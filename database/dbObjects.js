@@ -39,6 +39,7 @@ installSqliteConnectionCleanup(sequelize);
 const Servers = require(`./models/servers.js`)(sequelize, Sequelize.DataTypes);
 const AnnouncementDeliveryProgress = require(`./models/announcementDeliveryProgress.js`)(sequelize, Sequelize.DataTypes);
 const AuthRequestAttempts = require(`./models/authRequestAttempts.js`)(sequelize, Sequelize.DataTypes);
+const StreamPollHealth = require(`./models/streamPollHealth.js`)(sequelize, Sequelize.DataTypes);
 const Channels = require(`./models/channels.js`)(sequelize, Sequelize.DataTypes);
 const StreamChannelIdentities = require(`./models/streamChannelIdentities.js`)(sequelize, Sequelize.DataTypes);
 const PendingStreamVods = require(`./models/pendingStreamVods.js`)(sequelize, Sequelize.DataTypes);
@@ -436,6 +437,7 @@ ModmailTickets.belongsTo(Servers, { foreignKey: `guildId`, targetKey: `guildId`,
 
 module.exports = {
 	AuthRequestAttempts,
+	StreamPollHealth,
 	sequelize,
 	Servers,
 	AnnouncementDeliveryProgress,

@@ -12,6 +12,7 @@ const twitchStreams = require(`./twitchStreams.js`);
 const twitchVods = require(`./twitchVods.js`);
 const { getIdentityMap, recordStreamName } = require(`./streamNameMonitor.js`);
 const { processReplayRows, selectReplayRows } = require(`./replayWorker.js`);
+const { noopProviderPollContext } = require(`./streamPollSupervisor.js`);
 const authTokens = require(`../auth/authTokens.js`);
 const {
 	fetchMessage,
@@ -201,12 +202,16 @@ async function processPendingTwitchVods(client, twitchAuthToken) {
  * - Fetches Twitch data once globally
  * - Processes Discord updates per server
  */
-async function getTwitch(client) {
+async function getTwitch(client, pollContext = noopProviderPollContext) {
 	const { twitchAuthToken } = authTokens.getAuthTokens();
+	await pollContext.stage(`database-state`);
 	const { servers, channels, channelsByGuild } = await loadState();
 	const twitchChannels = channels.filter(chan => chan.twitchNotif);
+	await pollContext.stage(`identity-read`, { configuredCount: twitchChannels.length });
 	const identityMap = await getIdentityMap(twitchChannels, `twitch`);
+	await pollContext.stage(`provider-users`, { configuredCount: twitchChannels.length });
 	const twitchUsers = await getTwitchUsers(twitchChannels, identityMap, twitchClientId, twitchAuthToken);
+	await pollContext.stage(`identity-write`, { configuredCount: twitchChannels.length });
 	await Promise.all(twitchChannels.map(async chan => {
 		const user = twitchUsers.get(chan.id);
 		if (user) {
@@ -234,11 +239,20 @@ async function getTwitch(client) {
 	}
 
 	const channelNames = [...loginsByChannel.values()];
+	await pollContext.stage(`provider-streams`, { channelCount: channelNames.length });
 	const streamsData = await twitchStreams.getStreams(
 		channelNames,
 		twitchClientId,
 		twitchAuthToken,
 	);
+
+	let liveCount = 0;
+	let notificationCount = 0;
+	let errorCount = Object.values(streamsData).filter(record => record?.error).length;
+	await pollContext.stage(`discord-reconcile`, {
+		configuredCount: twitchChannels.length,
+		serverCount: servers.length,
+	});
 
 	for (const server of servers) {
 		const guild = client.guilds.cache.get(server.guildId);
@@ -270,6 +284,7 @@ async function getTwitch(client) {
 				}
 				return;
 			}
+			liveCount += 1;
 			if (chan.twitchStreamId && chan.twitchStreamId !== streamInfo.id) {
 				// A stream can end and restart between polls. Save the prior message
 				// for replay retries before replacing this channel's tracked stream.
@@ -340,7 +355,9 @@ async function getTwitch(client) {
 						{ where: { id: chan.id } },
 					),
 				});
+				notificationCount += 1;
 			} catch (err) {
+				errorCount += 1;
 				error(`Failed to send/edit Twitch message for ${chan.channelName}:`, err);
 			}
 		});
@@ -348,6 +365,7 @@ async function getTwitch(client) {
 		const channelResults = await Promise.allSettled(channelPromises);
 		for (const [index, result] of channelResults.entries()) {
 			if (result.status === `rejected`) {
+				errorCount += 1;
 				const channel = serverChannels[index];
 				error(`Failed to process Twitch channel ${channel.channelName} (row ${channel.id}) in guild ${server.guildId}:`, result.reason);
 			}
@@ -356,11 +374,19 @@ async function getTwitch(client) {
 
 	// Do not keep the live poll open for slow replay retries. Only one bounded
 	// replay worker runs per provider, while rows remain durable in SQLite.
+	await pollContext.stage(`replay-queue`);
 	if (!pendingReplayWork) {
 		pendingReplayWork = processPendingTwitchVods(client, twitchAuthToken)
 			.catch(err => error(`Failed to process pending Twitch replays:`, err))
 			.finally(() => { pendingReplayWork = null; });
 	}
+
+	return {
+		configuredCount: twitchChannels.length,
+		errorCount,
+		liveCount,
+		notificationCount,
+	};
 }
 
 module.exports = {

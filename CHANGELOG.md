@@ -2,6 +2,17 @@
 
 Notable changes to Hachi are documented here.
 
+## Unreleased
+
+### Added
+
+- Added durable Twitch and Kick poll heartbeats with stage, duration, stream-count, notification-count, and error data in the `streamPollHealth` table.
+- Added a provider-poll watchdog that logs the stalled stage and restarts Hachi through PM2 when a poll exceeds its bounded deadline.
+
+### Fixed
+
+- Bounded serialized stream-identity updates so one stuck database operation cannot prevent both Twitch and Kick polls from continuing.
+
 ## v3.13.1 - 2026-12-04
 
 ### Changed
