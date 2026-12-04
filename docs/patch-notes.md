@@ -4,6 +4,12 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
+# Unreleased
+
+### Reliability
+
+- Twitch and Kick polling now records durable heartbeat data and detects polls that stop making progress. If a poll exceeds its bounded watchdog deadline, Hachi records the stalled stage and restarts through PM2 instead of silently missing stream transitions. A stuck identity database update can no longer block both providers indefinitely.
+
 # v3.13.1 - 2026-12-04
 
 ### Security

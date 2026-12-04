@@ -9,6 +9,7 @@ const config = require(`../config/config.json`);
 const { ActivityType } = require(`discord.js`);
 const { updateKick, updateTwitch } = require(`../auth/refreshAuthTokens.js`);
 const { getAuthTokens } = require(`../auth/authTokens.js`);
+const { runProviderPoll } = require(`../modules/streamPollSupervisor.js`);
 const { checkBirthdays, runBirthdayMaintenance } = require(`./birthdays.js`);
 const { syncAllTwitchRoles } = require(`../modules/twitchRoles.js`);
 const { syncAllLinkBlockRules } = require(`./linkBlocking.js`);
@@ -19,7 +20,38 @@ const BIRTHDAY_MAINTENANCE_CRON = `7 * * * *`;
 const MODMAIL_CLEANUP_CRON = `17 * * * *`;
 
 function logCronFailure(jobName) {
-	return failure => error(`${jobName} cron job failed.`, failure, { module: `cron` });
+	return failure => error(`${jobName} cron job failed.`, failure, {
+		meta: {
+			stage: failure?.pollStage || null,
+			provider: failure?.pollProvider || null,
+		},
+		module: `cron`,
+	});
+}
+
+function providerPollIntervalMs(job) {
+	try {
+		const dates = job.nextDates(2);
+		return dates.length === 2 ? dates[1].toMillis() - dates[0].toMillis() : 60_000;
+	} catch {
+		return 60_000;
+	}
+}
+
+function createProviderPollJob({ provider, cronTime, run }) {
+	const job = CronJob.from({
+		cronTime,
+		onTick: async () => {
+			await runProviderPoll({
+				provider,
+				intervalMs: providerPollIntervalMs(job),
+				task: run,
+			});
+		},
+		waitForCompletion: true,
+		errorHandler: logCronFailure(provider),
+	});
+	return job;
 }
 
 module.exports = (client) => {
@@ -28,32 +60,32 @@ module.exports = (client) => {
 	return {
 		// Slow provider or database calls must finish before the next tick starts;
 		// overlapping stream polls amplify SQLite contention and API traffic.
-		Twitch: CronJob.from({
+		Twitch: createProviderPollJob({
+			provider: `Twitch`,
 			cronTime: config.twitchCron,
-			onTick: async () => {
+			run: async pollContext => {
 				// OAuth retries own provider recovery. Polling without a token only
 				// creates repeated unauthorized API requests.
 				if (!getAuthTokens().twitchAuthToken) {
-					return;
+					await pollContext.stage(`waiting-auth`);
+					return { status: `skipped` };
 				}
 
-				await getTwitch(client);
+				return getTwitch(client, pollContext);
 			},
-			waitForCompletion: true,
-			errorHandler: logCronFailure(`Twitch`),
 		}),
 
-		Kick: CronJob.from({
+		Kick: createProviderPollJob({
+			provider: `Kick`,
 			cronTime: config.kickCron,
-			onTick: async () => {
+			run: async pollContext => {
 				if (!getAuthTokens().kickAuthToken) {
-					return;
+					await pollContext.stage(`waiting-auth`);
+					return { status: `skipped` };
 				}
 
-				await getKick(client);
+				return getKick(client, pollContext);
 			},
-			waitForCompletion: true,
-			errorHandler: logCronFailure(`Kick`),
 		}),
 
 		Birthday: CronJob.from({

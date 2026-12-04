@@ -5,14 +5,29 @@ const { StreamChannelIdentities } = require(`../database/dbObjects.js`);
 const { info, warn } = require(`../utils/writeLog.js`);
 
 const PROVIDERS = new Set([`twitch`, `kick`]);
+const IDENTITY_OPERATION_TIMEOUT_MS = 20_000;
 const mismatchedIdentityWarnings = new Map();
 let identityOperationTail = Promise.resolve();
 
-function serializeIdentityOperation(operation) {
+function withTimeout(promise, timeoutMs) {
+	let timer;
+	const timeout = new Promise((_, reject) => {
+		timer = setTimeout(() => {
+			const error = new Error(`Stream identity update exceeded its ${timeoutMs} ms operation timeout.`);
+			error.name = `IdentityOperationTimeoutError`;
+			error.code = `IDENTITY_OPERATION_TIMEOUT`;
+			reject(error);
+		}, timeoutMs);
+	});
+	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function serializeIdentityOperation(operation, { timeoutMs = IDENTITY_OPERATION_TIMEOUT_MS } = {}) {
 	// Twitch and Kick polls can overlap. SQLite permits one writer, so keep
-	// identity changes in one queue across both providers and recover the queue
-	// after a failed operation so later polls can retry.
-	const result = identityOperationTail.then(operation);
+	// identity changes in one queue across both providers. Advancing the tail
+	// after the timeout keeps one stuck database operation from blocking both
+	// provider polls indefinitely; the late operation remains best-effort.
+	const result = withTimeout(identityOperationTail.then(operation), Math.max(1, timeoutMs));
 	identityOperationTail = result.catch(() => null);
 	return result;
 }
@@ -34,7 +49,7 @@ async function getIdentityMap(channels, provider) {
 	return new Map(identities.map(identity => [identity.channelId, identity]));
 }
 
-async function recordStreamName(channel, provider, providerUserId, currentName) {
+async function recordStreamName(channel, provider, providerUserId, currentName, options = {}) {
 	if (!PROVIDERS.has(provider)) {
 		throw new Error(`Unknown stream provider: ${provider}`);
 	}
@@ -90,10 +105,11 @@ async function recordStreamName(channel, provider, providerUserId, currentName) 
 		}
 
 		return identity;
-	});
+	}, options);
 }
 
 module.exports = {
 	getIdentityMap,
+	IDENTITY_OPERATION_TIMEOUT_MS,
 	recordStreamName,
 };

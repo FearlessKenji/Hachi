@@ -63,6 +63,24 @@ const EXPECTED_SCHEMA = [
 		indexes: [index(`authRequestAttemptsProviderTime`, [`provider`, `attemptedAt`])],
 	},
 	{
+		name: `streamPollHealth`,
+		columns: [
+			column(`provider`, `VARCHAR(255)`, { primaryKey: true }),
+			column(`lastStartedAt`, `DATETIME`, { nullable: true }),
+			column(`lastCompletedAt`, `DATETIME`, { nullable: true }),
+			column(`lastDurationMs`, `INTEGER`, { nullable: true }),
+			column(`lastStatus`, `VARCHAR(255)`, { defaultValue: `'idle'` }),
+			column(`lastStage`, `VARCHAR(255)`, { nullable: true }),
+			column(`lastDetail`, `TEXT`, { nullable: true }),
+			column(`lastError`, `TEXT`, { nullable: true }),
+			column(`configuredCount`, `INTEGER`, { defaultValue: `0` }),
+			column(`liveCount`, `INTEGER`, { defaultValue: `0` }),
+			column(`notificationCount`, `INTEGER`, { defaultValue: `0` }),
+			column(`errorCount`, `INTEGER`, { defaultValue: `0` }),
+		],
+		indexes: [],
+	},
+	{
 		name: `channels`,
 		columns: [
 			column(`id`, `INTEGER`, { autoIncrement: true, primaryKey: true }),

@@ -1091,6 +1091,7 @@ function validateProjectFiles() {
 		`config/configCheck.js`,
 		`database/dbAudit.js`,
 		`database/dbInit.js`,
+		`database/models/streamPollHealth.js`,
 		`docs/_config.yml`,
 		`docs/patch-notes.md`,
 		`scripts/releaseCheck.js`,
@@ -1100,6 +1101,7 @@ function validateProjectFiles() {
 		`events/guildDelete.js`,
 		`events/ready.js`,
 		`index.js`,
+		`modules/streamPollSupervisor.js`,
 		`scripts/syntaxCheck.js`,
 	];
 
@@ -2657,6 +2659,80 @@ async function validateReplayWorkerBounds() {
 		`Replay processing did not enforce its four-request concurrency cap.`);
 }
 
+async function validateStreamPollWatchdog() {
+	const { StreamPollHealth } = require(resolveProject(`database`, `dbObjects.js`));
+	const log = require(resolveProject(`utils`, `writeLog.js`));
+	const original = {
+		error: log.error,
+		upsert: StreamPollHealth.upsert,
+	};
+	const healthWrites = [];
+	const stalls = [];
+	let releaseBlockedPoll;
+	let pollCalls = 0;
+	let notifications = 0;
+	const blockedPoll = new Promise(resolve => {
+		releaseBlockedPoll = resolve;
+	});
+
+	try {
+		StreamPollHealth.upsert = async values => {
+			healthWrites.push({ ...values });
+		};
+		const { runProviderPoll } = requireFresh(`modules`, `streamPollSupervisor.js`);
+		const first = await runProviderPoll({
+			provider: `Twitch`,
+			intervalMs: 60_000,
+			watchdogMs: 30,
+			onStall: error => stalls.push(error),
+			task: async context => {
+				pollCalls += 1;
+				await context.stage(`identity-write`, { channelId: 1 });
+				await blockedPoll;
+				if (!context.isExpired()) {
+					notifications += 1;
+				}
+				return { configuredCount: 1, liveCount: 1, notificationCount: 1 };
+			},
+		});
+		assert(first === null && stalls.length === 1 &&
+			stalls[0].pollProvider === `Twitch` &&
+			stalls[0].pollStage === `identity-write`,
+		`A stalled provider poll was not identified with its active stage.`);
+		assert(healthWrites.some(write => write.lastStatus === `stalled` &&
+			write.lastStage === `identity-write`),
+		`A stalled poll did not persist its durable health state.`);
+
+		const second = await runProviderPoll({
+			provider: `Twitch`,
+			intervalMs: 60_000,
+			watchdogMs: 200,
+			onStall: error => stalls.push(error),
+			task: async context => {
+				pollCalls += 1;
+				await context.stage(`discord-reconcile`, { channelId: 1 });
+				notifications += 1;
+				return { configuredCount: 1, liveCount: 1, notificationCount: 1 };
+			},
+		});
+		assert(pollCalls === 2 && second.notificationCount === 1 && notifications === 1,
+			`The next poll did not resume cleanly after the watchdog timeout.`);
+		assert(healthWrites.some(write => write.lastStatus === `completed` &&
+			write.lastStage === `completed` && write.lastDurationMs >= 0),
+		`A completed provider poll did not persist its duration and counts.`);
+
+		releaseBlockedPoll();
+		await waitImmediate();
+		assert(notifications === 1, `A timed-out poll emitted a duplicate notification after recovery.`);
+		assert(log.error === original.error, `Watchdog test unexpectedly replaced the logger.`);
+	} finally {
+		releaseBlockedPoll();
+		StreamPollHealth.upsert = original.upsert;
+		log.error = original.error;
+		delete require.cache[require.resolve(resolveProject(`modules`, `streamPollSupervisor.js`))];
+	}
+}
+
 async function validateTwitchPendingVodUpdate() {
 	const twitchStreams = require(resolveProject(`modules`, `twitchStreams.js`));
 	const twitchVods = require(resolveProject(`modules`, `twitchVods.js`));
@@ -3267,6 +3343,11 @@ async function validateStreamNameMonitoring() {
 	try {
 		log.info = (message, options) => renameEvents.push({ message: String(message), options });
 		StreamChannelIdentities.findCreateFind = async ({ where, defaults }) => {
+			if (where.channelId === 999) {
+				return new Promise(resolve => {
+					void resolve;
+				});
+			}
 			let identity = identities.find(item => item.channelId === where.channelId && item.provider === where.provider);
 			if (identity) {
 				return [identity, false];
@@ -3302,6 +3383,31 @@ async function validateStreamNameMonitoring() {
 		await monitor.recordStreamName(channels[0], `kick`, `202`, `new_kick_name`);
 		await monitor.recordStreamName(channels[1], `twitch`, `twitch-id-102`, `other_current_name`);
 		await monitor.recordStreamName(channels[0], `twitch`, `different-account`, `hijacked_name`);
+		const timeoutStartedAt = Date.now();
+		let identityTimeout = null;
+		try {
+			await monitor.recordStreamName(
+				{ id: 999, guildId: `timeout-guild`, channelName: `timeout_stream` },
+				`twitch`,
+				`timeout-user`,
+				`timeout_stream`,
+				{ timeoutMs: 20 },
+			);
+		} catch (err) {
+			identityTimeout = err;
+		}
+		assert(identityTimeout?.code === `IDENTITY_OPERATION_TIMEOUT` &&
+			Date.now() - timeoutStartedAt < 500,
+		`A stuck identity operation did not time out promptly.`);
+		const resumedIdentity = await monitor.recordStreamName(
+			channels[1],
+			`twitch`,
+			`twitch-id-102`,
+			`other_current_name`,
+			{ timeoutMs: 100 },
+		);
+		assert(resumedIdentity?.providerUserId === `twitch-id-102`,
+			`The identity queue did not resume after a timed-out operation.`);
 		assert(renameEvents.length === 2,
 			`Only actual Twitch and Kick name changes should emit rename audit events.`);
 		assert(renameEvents[0].message.includes(`shared_name -> new_twitch_name`) &&
@@ -5056,6 +5162,7 @@ async function main() {
 	await test(`stream announcement fetches distinguish deletion from transient errors`, validateStreamMessageFetch);
 	await test(`unchanged live alerts skip Discord edits while viewer changes remain visible`, validateStreamUpdateSuppression);
 	await test(`replay work rotates through bounded batches with limited concurrency`, validateReplayWorkerBounds);
+	await test(`stream poll watchdog records stalled stages and resumes`, validateStreamPollWatchdog);
 	await test(`Twitch announcements end before replay availability and preserve end times`, validateTwitchPendingVodUpdate);
 	await test(`Kick VoD lookup uses resolved slugs and preserves missing-channel state`, validateKickChannelRouting);
 	await test(`stream renames preserve one alias and independent provider names`, validateStreamNameMonitoring);

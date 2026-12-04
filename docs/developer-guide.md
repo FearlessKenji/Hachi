@@ -304,9 +304,18 @@ Provider modules live under `modules/`.
 Twitch/Kick fetchers:
 
 - `getTwitch.js` and `getKick.js` are high-level cron entry points.
+- `streamPollSupervisor.js` runs each provider poll under a watchdog, records
+  durable stage health, and exits for PM2 recovery after a stalled deadline.
 - `twitchStreams.js`, `twitchChannel.js`, `twitchVods.js`, `kickStreams.js`,
   `kickUser.js`, and `kickVods.js` perform provider API calls.
 - `streamUtils.js` holds shared notification/embed/message update helpers.
+
+Each poll updates one row per provider in `streamPollHealth`. The row records
+the last start/completion, duration, active stage, error state, and configured,
+live, notification, and error counts. Stage checkpoints distinguish database
+loads, identity reads and writes, provider requests, Discord reconciliation,
+and replay scheduling. `streamNameMonitor.js` also bounds its shared identity
+write queue so a timed-out database operation cannot block later provider polls.
 
 Twitch role sync:
 

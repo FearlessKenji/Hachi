@@ -11,6 +11,7 @@ const kickVods = require(`./kickVods.js`);
 const { getChannelsByBroadcasterIds, normalizeBroadcasterId } = require(`./kickIdentity.js`);
 const { getIdentityMap, recordStreamName } = require(`./streamNameMonitor.js`);
 const { processReplayRows, selectReplayRows } = require(`./replayWorker.js`);
+const { noopProviderPollContext } = require(`./streamPollSupervisor.js`);
 const authTokens = require(`../auth/authTokens.js`);
 const { warn, error } = require(`../utils/writeLog.js`);
 const {
@@ -277,18 +278,23 @@ async function processPendingKickVods(client, channelsById) {
  * - Fetches Kick data once globally
  * - Processes Discord updates per server
  */
-async function getKick(client) {
+async function getKick(client, pollContext = noopProviderPollContext) {
 	const { kickAuthToken } = authTokens.getAuthTokens();
+	await pollContext.stage(`database-state`);
 	const [streamState, liveSessions] = await Promise.all([
 		loadState(),
 		KickLiveSessions.findAll({ raw: true }),
 	]);
 	const { servers, channels, channelsByGuild } = streamState;
 	const sessionsByChannel = new Map(liveSessions.map(session => [session.channelId, session]));
+	await pollContext.stage(`identity-read`, {
+		configuredCount: channels.filter(channel => channel.kickNotif).length,
+	});
 	const identityMap = await getIdentityMap(channels, `kick`);
 	const channelNames = channels
 		.filter(c => c.kickNotif && !identityMap.get(c.id)?.providerUserId)
 		.map(c => c.channelName);
+	await pollContext.stage(`provider-lookup`, { channelCount: channelNames.length });
 	const [streamsData, channelsById] = await Promise.all([
 		kickStreams.getStreams(channelNames, kickClientId, kickAuthToken),
 		getChannelsByBroadcasterIds(
@@ -300,6 +306,8 @@ async function getKick(client) {
 	const serversByGuildId = new Map(servers.map(server => [server.guildId, server]));
 	const resolvedChannels = new Map();
 	const liveBroadcasterIds = new Set();
+	let liveCount = 0;
+	let errorCount = 0;
 	for (const chan of channels) {
 		if (!chan.kickNotif) {
 			continue;
@@ -317,21 +325,47 @@ async function getKick(client) {
 		const server = serversByGuildId.get(chan.guildId);
 		if (streamInfo?.stream?.is_live && server &&
 			targetChannel(client, chan, server, `selfKickChannelId`).discordChannel) {
+			liveCount += 1;
 			const liveUserId = normalizeBroadcasterId(streamInfo.broadcaster_user_id);
 			if (liveUserId) {
 				liveBroadcasterIds.add(liveUserId);
 			}
 		}
 	}
+	for (const resolved of resolvedChannels.values()) {
+		if (resolved.streamRecord?.error) {
+			errorCount += 1;
+		}
+	}
+	await pollContext.stage(`identity-write`, {
+		configuredCount: [...resolvedChannels.keys()].length,
+	});
+	await Promise.all(channels.filter(channel => channel.kickNotif).map(async channel => {
+		const { streamInfo } = resolvedChannels.get(channel.id);
+		try {
+			await observeKickName(channel, streamInfo, identityMap.get(channel.id));
+		} catch (err) {
+			errorCount += 1;
+			error(`Failed to record Kick channel name for ${channel.channelName}:`, err);
+		}
+	}));
 	// Profiles are shared across servers during this poll, including when the
 	// same broadcaster has an announcement in more than one guild.
 	const usersByIdPromise = liveBroadcasterIds.size ?
 		kickUser.getUsersByIds([...liveBroadcasterIds], kickClientId, kickAuthToken)
 			.catch(err => {
+				errorCount += 1;
 				error(`Failed to fetch Kick user profiles:`, err);
 				return new Map();
 			}) :
 		Promise.resolve(new Map());
+
+	await pollContext.stage(`provider-users`, { liveCount });
+	await pollContext.stage(`discord-reconcile`, {
+		configuredCount: channels.filter(channel => channel.kickNotif).length,
+		serverCount: servers.length,
+	});
+	let notificationCount = 0;
 
 	for (const server of servers) {
 		const guild = client.guilds.cache.get(server.guildId);
@@ -342,11 +376,6 @@ async function getKick(client) {
 			}
 
 			const { savedUserId, streamRecord, streamInfo } = resolvedChannels.get(chan.id);
-			try {
-				await observeKickName(chan, streamInfo, identityMap.get(chan.id));
-			} catch (err) {
-				error(`Failed to record Kick channel name for ${chan.channelName}:`, err);
-			}
 
 			if (!savedUserId && (!streamRecord || streamRecord.error)) {
 				return;
@@ -365,6 +394,7 @@ async function getKick(client) {
 							chan, server, guild, client, null, null, liveSessionFor(chan, sessionsByChannel),
 						);
 					} catch (err) {
+						errorCount += 1;
 						error(`Failed to check ended Kick message for ${chan.channelName}:`, err);
 					}
 				}
@@ -386,6 +416,7 @@ async function getKick(client) {
 							liveSessionFor(chan, sessionsByChannel),
 						);
 					} catch (err) {
+						errorCount += 1;
 						error(`Failed to update ended Kick message for ${chan.channelName}:`, err);
 					}
 				}
@@ -484,7 +515,9 @@ async function getKick(client) {
 						startTime: currentExactStart,
 					});
 				}
+				notificationCount += 1;
 			} catch (err) {
+				errorCount += 1;
 				error(`Failed to send/edit kick message for ${chan.channelName}:`, err);
 			}
 		});
@@ -492,6 +525,7 @@ async function getKick(client) {
 		const channelResults = await Promise.allSettled(channelPromises);
 		for (const [index, result] of channelResults.entries()) {
 			if (result.status === `rejected`) {
+				errorCount += 1;
 				const channel = serverChannels[index];
 				error(`Failed to process Kick channel ${channel.channelName} (row ${channel.id}) in guild ${server.guildId}:`, result.reason);
 			}
@@ -500,11 +534,19 @@ async function getKick(client) {
 
 	// Replay retries run behind a bounded worker, so slow archives never delay
 	// the next live-alert poll. The saved queue survives a process restart.
+	await pollContext.stage(`replay-queue`);
 	if (!pendingReplayWork) {
 		pendingReplayWork = processPendingKickVods(client, channelsById)
 			.catch(err => error(`Failed to process pending Kick replays:`, err))
 			.finally(() => { pendingReplayWork = null; });
 	}
+
+	return {
+		configuredCount: channels.filter(channel => channel.kickNotif).length,
+		errorCount,
+		liveCount,
+		notificationCount,
+	};
 }
 
 module.exports = {
