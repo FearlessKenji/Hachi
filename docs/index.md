@@ -5,6 +5,6 @@ Hachi is a Discord bot for Twitch and Kick stream notifications, birthday remind
 - [Changelog](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md)
 - [Patch Notes](patch-notes.html)
 - [Privacy Policy](privacy-policy.html)
-- [Terms of Service](terms-and-conditions.html)
+- [Terms of Service](terms-of-service.html)
 
 These documents apply to the hosted Hachi Discord bot operated by FearlessKenji.

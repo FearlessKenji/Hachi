@@ -4,6 +4,12 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
+# v3.13.1 - 2026-12-04
+
+### Security
+
+- Updated runtime and development dependencies to remove all current moderate-or-higher npm audit advisories. No setup changes are required.
+
 # v3.13.0 - 2026-11-09
 
 ### Reliability

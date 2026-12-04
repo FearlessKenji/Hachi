@@ -1096,7 +1096,7 @@ function validateProjectFiles() {
 		`scripts/releaseCheck.js`,
 		`scripts/validateReleaseMetadata.js`,
 		`docs/privacy-policy.md`,
-		`docs/terms-and-conditions.md`,
+		`docs/terms-of-service.md`,
 		`events/guildDelete.js`,
 		`events/ready.js`,
 		`index.js`,
