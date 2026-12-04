@@ -6,7 +6,7 @@ Notable changes to Hachi are documented here.
 
 ### Changed
 
-- Updated runtime and development dependencies to current patched releases, including `tar` 8.1.2 and a `minimatch` 11.0.10 override, to resolve current dependency-audit findings.
+- Updated compatible runtime and development dependencies, including `tar` 8.1.2 and a `minimatch` 11.0.10 override, to resolve current dependency-audit findings while retaining the CI-compatible SQLCipher package release.
 - Corrected package metadata to describe Hachi's current feature set, removed the obsolete Reddit keyword, and aligned the legal index and smoke-test file list with the Terms page filename.
 
 ## v3.13.0 - 2026-11-09
