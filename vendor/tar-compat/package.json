@@ -1,0 +1,14 @@
+{
+  "name": "tar",
+  "version": "8.1.2",
+  "private": true,
+  "description": "Compatibility adapter that lets older native build tools use secure tar 8 releases.",
+  "main": "index.js",
+  "dependencies": {
+    "tar-secure": "npm:tar@8.1.2"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT"
+}
