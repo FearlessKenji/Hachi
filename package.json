@@ -1,6 +1,6 @@
 {
   "dependencies": {
-    "better-sqlite3-multiple-ciphers": "13.0.3",
+    "better-sqlite3-multiple-ciphers": "13.2.0",
     "cron": "^4.4.2",
     "discord.js": "^14.28.1",
     "dotenv": "^18.0.10",
@@ -9,28 +9,28 @@
     "sequelize": "^6.37.8",
     "sqlite3": "^6.0.1",
     "tar": "file:vendor/tar-compat",
-    "ws": "^8.23.1"
+    "ws": "^8.23.2"
   },
   "overrides": {
-    "brace-expansion": "5.0.12",
-    "js-yaml": "4.3.2",
-    "minimatch": "11.0.10",
+    "brace-expansion": "5.1.4",
+    "js-yaml": "4.3.3",
+    "minimatch": "11.0.13",
     "node-gyp": {
       "tar": "$tar"
     },
     "sqlite3": {
       "tar": "$tar"
     },
-    "undici": "6.29.1",
+    "undici": "6.29.2",
     "uuid": "^11.1.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.16.0"
+    "eslint": "^10.17.0"
   },
   "name": "Hachi",
   "description": "A Discord bot for Twitch and Kick live notifications, Modmail, raid protection, reaction roles, birthdays, and server utilities.",
-  "version": "3.13.1",
+  "version": "3.14.0",
   "main": "index.js",
   "scripts": {
     "start": "node .",
