@@ -6,9 +6,11 @@ full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hach
 
 # Unreleased
 
+# v3.14.0 - 2026-12-15
+
 ### Reliability
 
-- Twitch and Kick polling now records durable heartbeat data and detects polls that stop making progress. If a poll exceeds its bounded watchdog deadline, Hachi records the stalled stage and restarts through PM2 instead of silently missing stream transitions. A stuck identity database update can no longer block both providers indefinitely.
+- Twitch and Kick polling now records durable health information and detects stalled polls. A stalled poll logs its active stage and exits so PM2 can restart a managed Hachi; a stuck stream-identity update no longer holds both provider polls indefinitely.
 
 # v3.13.1 - 2026-12-04
 
