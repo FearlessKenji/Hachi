@@ -4,6 +4,16 @@ Notable changes to Hachi are documented here.
 
 ## Unreleased
 
+## v3.14.2 - 2026-12-18
+
+### Fixed
+
+- Preserve the original parent reference when replacing Instagram replies, with Discord's standalone fallback for deleted parents.
+
+### Changed
+
+- Log Discord acceptance and database checkpoint outcomes for upcoming birthday reminders with message and process IDs to diagnose duplicate posts.
+
 ## v3.14.1 - 2026-12-17
 
 ### Fixed

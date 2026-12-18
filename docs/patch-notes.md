@@ -6,6 +6,12 @@ full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hach
 
 # Unreleased
 
+# v3.14.2 - 2026-12-18
+
+### Link Fixing
+
+- Instagram replacement messages retain the original reply context without pinging anyone. If the parent message has been deleted, Hachi posts the cleaned message on its own.
+
 # v3.14.1 - 2026-12-17
 
 ### Announcements

@@ -1945,6 +1945,64 @@ async function validateToolDatabaseConnectionPromises() {
 	}
 }
 
+async function validateInstagramRepostReplies() {
+	const { MessageType, MessageFlags } = require(`discord.js`);
+	const { LinkConfigs, LinkFixRules } = require(resolveProject(`database`, `dbObjects.js`));
+	const { replyWithFixedSocialLinks } = requireFresh(`events`, `messageCreate.js`);
+	const originalFindOne = LinkConfigs.findOne;
+	const originalFindAll = LinkFixRules.findAll;
+	try {
+		LinkConfigs.findOne = async () => ({ fixingEnabled: true });
+		LinkFixRules.findAll = async () => [{ sourceDomain: `instagram.com`, targetDomain: `www.kkinstagram.com` }];
+		for (const scenario of [`reply`, `missing parent`, `standalone`, `send failure`, `attachment`]) {
+			const calls = [];
+			const parentId = `123456789012345678`;
+			const isReply = scenario !== `standalone`;
+			const failure = new Error(`simulated send failure`);
+			const message = {
+				id: `223456789012345678`, guild: { id: `guild` }, author: { id: `323456789012345678` },
+				content: `Look! https://www.instagram.com/reel/example/?igsh=tracking @everyone`,
+				type: isReply ? MessageType.Reply : MessageType.Default,
+				reference: isReply ? { messageId: parentId } : null,
+				deletable: true, attachments: new Map(), stickers: new Map(), components: [],
+				channel: {
+					async send(payload) {
+						calls.push(`send`);
+						assert(payload.content === `<@323456789012345678> posted: Look! https://www.kkinstagram.com/reel/example/ @everyone`, `Repost lost text or retained tracking.`);
+						assert(payload.flags === MessageFlags.SuppressNotifications && payload.allowedMentions.parse.length === 0 &&
+							payload.allowedMentions.repliedUser === false, `Repost must silence all mentions and notifications.`);
+						if (isReply) {
+							assert(payload.reply?.messageReference === parentId && payload.reply.failIfNotExists === false,
+								`Repost must target the parent and allow Discord's missing-parent fallback.`);
+						} else {
+							assert(!payload.reply, `Standalone repost unexpectedly references a message.`);
+						}
+						if (scenario === `send failure`) {
+							throw failure;
+						}
+						calls.push(`sent`);
+					},
+				},
+				async delete() { calls.push(`delete`); },
+			};
+			if (scenario === `attachment`) {
+				message.attachments.set(`file`, {});
+			}
+			try {
+				await replyWithFixedSocialLinks(message);
+				assert(scenario !== `send failure`, `Send failure must reach the event's error handler.`);
+			} catch (err) {
+				assert(scenario === `send failure` && err === failure, `Unexpected Instagram repost error.`);
+			}
+			const expected = scenario === `attachment` ? `` : (scenario === `send failure` ? `send` : `send,sent,delete`);
+			assert(calls.join(`,`) === expected, `Instagram repost order failed for ${scenario}.`);
+		}
+	} finally {
+		LinkConfigs.findOne = originalFindOne;
+		LinkFixRules.findAll = originalFindAll;
+	}
+}
+
 function validatePureHelpers() {
 	const { DateTime } = require(`luxon`);
 	const { birthdayAutocompletes, timezoneAutocompletes } = requireFresh(`utils`, `autocompletes.js`);
@@ -5215,6 +5273,85 @@ async function validateGracefulShutdownDrain() {
 	`Shutdown should leave SQLite open for process exit when active work exceeds its drain limit.`);
 }
 
+async function validateBirthdayReminderCheckpointLogging() {
+	const { DateTime } = require(`luxon`);
+	const dbObjects = require(resolveProject(`database`, `dbObjects.js`));
+	const logger = require(resolveProject(`utils`, `writeLog.js`));
+	const birthdayPath = resolveProject(`utils`, `birthdays.js`);
+	const originalBirthdayUsers = dbObjects.BirthdayUsers;
+	const originalInfo = logger.info;
+	const originalError = logger.error;
+	const logs = [];
+	const databaseError = new Error(`simulated database checkpoint failure`);
+	const config = {
+		guildId: `reminder-log-test`,
+		weekChannelId: `reminder-channel`,
+		update: async () => {
+			if (failServerCheckpoint) {
+				throw databaseError;
+			}
+		},
+	};
+	const channel = { send: async () => ({ id: `discord-message-123` }) };
+	const guild = { channels: { cache: new Map([[`reminder-channel`, channel]]) } };
+	const client = { guilds: { cache: new Map([[config.guildId, guild]]) } };
+	const now = DateTime.fromISO(`2026-12-14T12:00:00`, { zone: `UTC` });
+	let failMemberCheckpoint = true;
+	let failServerCheckpoint = false;
+
+	try {
+		dbObjects.BirthdayUsers = {
+			findAll: async () => [{ guildId: config.guildId, userId: `member`, month: 12, day: 28 }],
+			update: async () => {
+				if (failMemberCheckpoint) {
+					throw databaseError;
+				}
+			},
+		};
+		logger.info = (message, options) => logs.push({ level: `info`, message, options });
+		logger.error = (message, err, options) => logs.push({ level: `error`, message, err, options });
+		const { sendPendingUpcomingBirthdayReminders } = requireFresh(`utils`, `birthdays.js`);
+
+		let rejectedWithDatabaseError = false;
+		try {
+			await sendPendingUpcomingBirthdayReminders(client, config, now);
+		} catch (err) {
+			rejectedWithDatabaseError = err === databaseError;
+		}
+		assert(rejectedWithDatabaseError, `An upcoming birthday checkpoint failure was swallowed.`);
+		assert(logs.some(log => log.level === `info` && log.message.includes(`accepted by Discord`) &&
+			log.options.meta.messageId === `discord-message-123` && log.options.meta.pid === process.pid),
+		`The accepted reminder log did not identify its Discord message and process.`);
+		assert(logs.some(log => log.level === `error` && log.err === databaseError &&
+			log.message.includes(`member delivery checkpoint failed`) &&
+			log.options.meta.messageId === `discord-message-123`),
+		`A failed reminder checkpoint did not log the database error and Discord message ID.`);
+		logs.length = 0;
+		failMemberCheckpoint = false;
+		failServerCheckpoint = true;
+		try {
+			await sendPendingUpcomingBirthdayReminders(client, config, now);
+		} catch (err) {
+			assert(err === databaseError, `The server checkpoint raised an unexpected error.`);
+		}
+		assert(logs.some(log => log.level === `error` && log.err === databaseError &&
+			log.message.includes(`server delivery checkpoint failed`) &&
+			log.options.meta.messageId === `discord-message-123`),
+		`A failed server checkpoint did not log the database error and Discord message ID.`);
+		logs.length = 0;
+		failServerCheckpoint = false;
+		await sendPendingUpcomingBirthdayReminders(client, config, now);
+		assert(logs.some(log => log.level === `info` && log.message.includes(`checkpoint saved`) &&
+			log.options.meta.messageId === `discord-message-123`),
+		`A successful reminder checkpoint was not logged.`);
+	} finally {
+		dbObjects.BirthdayUsers = originalBirthdayUsers;
+		logger.info = originalInfo;
+		logger.error = originalError;
+		delete require.cache[require.resolve(birthdayPath)];
+	}
+}
+
 async function main() {
 	let dbObjects = null;
 
@@ -5264,6 +5401,7 @@ async function main() {
 	await test(`warning logs retain Error details and metadata`, validateWarningErrorLogging);
 	await test(`cron errors name their jobs and configured schedules stay intact`, validateCronSchedulesAndErrors);
 	await test(`pure utility helpers return expected values`, validatePureHelpers);
+	await test(`Instagram reposts preserve reply targets and delete only after sending`, validateInstagramRepostReplies);
 	await test(`Kick VoD lookup handles missing channels without error floods`, validateKickVodLookup);
 	await test(`replay outages suppress duplicate errors and log recovery`, validateReplayFailureLogging);
 	await test(`Kick HTTP 404 slugs stay unresolved without repeated errors`, validateKickMissingSlugResponse);
@@ -5278,6 +5416,7 @@ async function main() {
 	await test(`concurrent Twitch identity capture persists every channel`, validateConcurrentStreamIdentityWrites);
 	await test(`expired server cleanup removes dependents before IDs and preserves rejoins`, validateServerCleanupDependencyOrder);
 	await test(`birthday departures retain, restore, and purge server data and orphaned cards`, validateBirthdayMemberRetention);
+	await test(`birthday reminder checkpoint logs distinguish Discord sends from database failures`, validateBirthdayReminderCheckpointLogging);
 	await test(`/stream list shows independent Twitch and Kick names on one row`, validateStreamListProviderNames);
 	await test(`Kick and Twitch resolve renamed accounts by stable provider ID`, validateProviderIdentityLookups);
 	await test(`Kick channel slugs batch without cross-matching or retry storms`, validateKickSlugBatching);
