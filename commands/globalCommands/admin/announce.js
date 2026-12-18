@@ -13,7 +13,8 @@ const config = require(`../../../config/config.json`);
 const { broadcastLatestPatchNotes } = require(`../../../utils/announcements.js`);
 const { requireManageServer } = require(`../../../utils/commandPermissions.js`);
 const { isConfiguredOwner } = require(`../../../utils/configValues.js`);
-const { error: logError, info } = require(`../../../utils/writeLog.js`);
+const { isUnknownInteractionError } = require(`../../../utils/interactionErrors.js`);
+const { error: logError, info, warn } = require(`../../../utils/writeLog.js`);
 
 const RESULT_MESSAGE_LIMIT = 1900;
 
@@ -66,7 +67,25 @@ function summarizeResults(results) {
 	return messages;
 }
 
+async function deliverResultMessages(interaction, messages) {
+	try {
+		await interaction.editReply({ content: messages[0] });
+		for (const content of messages.slice(1)) {
+			await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
+		}
+	} catch (err) {
+		if (isUnknownInteractionError(err)) {
+			// The broadcast already finished; an expired token only prevents showing
+			// its private summary, so do not report the broadcast as failed.
+			warn(`Patch-note broadcast completed, but the interaction expired before its results could be shown.`);
+			return;
+		}
+		throw err;
+	}
+}
+
 module.exports = {
+	deliverResultMessages,
 	summarizeResults,
 	data: new SlashCommandBuilder()
 		.setName(`announce`)
@@ -106,6 +125,7 @@ module.exports = {
 
 		await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
+		let resultMessages;
 		try {
 			const force = interaction.options.getBoolean(`force`) || false;
 			const results = await broadcastLatestPatchNotes(interaction.client, { force });
@@ -125,15 +145,13 @@ module.exports = {
 				module: `announcements`,
 			});
 
-			const resultMessages = summarizeResults(results);
-
-			await interaction.editReply({ content: resultMessages[0] });
-			for (const content of resultMessages.slice(1)) {
-				await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
-			}
+			resultMessages = summarizeResults(results);
 		} catch (err) {
 			logError(`Failed to broadcast patch notes:`, err);
-			await interaction.editReply({ content: `Failed to broadcast patch notes: ${err.message}` });
+			await deliverResultMessages(interaction, [`Failed to broadcast patch notes: ${err.message}`]);
+			return;
 		}
+
+		await deliverResultMessages(interaction, resultMessages);
 	},
 };

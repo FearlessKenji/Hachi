@@ -9,6 +9,7 @@ const { warn, error } = require(`../utils/writeLog.js`);
 const { autocompletes } = require(`../utils/autocompletes.js`);
 const { sendAnnouncementWarningToManager } = require(`../utils/announcements.js`);
 const { sendVerificationPanelWarningToManager } = require(`../utils/twitchVerificationPanels.js`);
+const { isInteractionResponseClosedError, isUnknownInteractionError } = require(`../utils/interactionErrors.js`);
 
 async function sendInteractionError(interaction) {
 	const payload = {
@@ -23,6 +24,10 @@ async function sendInteractionError(interaction) {
 			await interaction.reply(payload);
 		}
 	} catch (err) {
+		if (isInteractionResponseClosedError(err)) {
+			warn(`Could not send an interaction error response because the interaction is no longer available.`);
+			return;
+		}
 		error(`Failed to send interaction error response:`, err);
 	}
 }
@@ -57,8 +62,14 @@ module.exports = {
 					warn(`Could not send an update-channel warning after ${interaction.commandName}.`, warningError);
 				}
 			} catch (err) {
-				error(`Error executing ${interaction.commandName}`, err);
-				await sendInteractionError(interaction);
+				if (isUnknownInteractionError(err)) {
+					warn(`Interaction for ${interaction.commandName} expired before Hachi could respond.`);
+				} else {
+					error(`Error executing ${interaction.commandName}`, err);
+					if (!isInteractionResponseClosedError(err)) {
+						await sendInteractionError(interaction);
+					}
+				}
 			}
 
 			return;
@@ -76,8 +87,14 @@ module.exports = {
 			try {
 				await command.execute(interaction);
 			} catch (err) {
-				error(`Error executing ${interaction.commandName}`, err);
-				await sendInteractionError(interaction);
+				if (isUnknownInteractionError(err)) {
+					warn(`Interaction for ${interaction.commandName} expired before Hachi could respond.`);
+				} else {
+					error(`Error executing ${interaction.commandName}`, err);
+					if (!isInteractionResponseClosedError(err)) {
+						await sendInteractionError(interaction);
+					}
+				}
 			}
 
 			return;
@@ -102,8 +119,14 @@ module.exports = {
 			try {
 				await command.handleComponent(interaction);
 			} catch (err) {
-				error(`Error handling interaction:`, err);
-				await sendInteractionError(interaction);
+				if (isUnknownInteractionError(err)) {
+					warn(`Interaction expired before Hachi could handle it.`);
+				} else {
+					error(`Error handling interaction:`, err);
+					if (!isInteractionResponseClosedError(err)) {
+						await sendInteractionError(interaction);
+					}
+				}
 			}
 		}
 
@@ -121,8 +144,14 @@ module.exports = {
 			try {
 				await command.handleModalSubmit(interaction);
 			} catch (err) {
-				error(`Error handling modal submit:`, err);
-				await sendInteractionError(interaction);
+				if (isUnknownInteractionError(err)) {
+					warn(`Interaction expired before Hachi could handle it.`);
+				} else {
+					error(`Error handling modal submit:`, err);
+					if (!isInteractionResponseClosedError(err)) {
+						await sendInteractionError(interaction);
+					}
+				}
 			}
 		}
 	},

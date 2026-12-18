@@ -8,6 +8,10 @@ full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hach
 
 # v3.14.1 - 2026-12-17
 
+### Announcements
+
+- If Discord expires the `/announce` interaction after a patch-note broadcast completes, the private summary can be lost while the broadcast stays delivered.
+
 ### Link Fixing
 
 - With Instagram-to-KKInstagram link fixing enabled, Hachi reposts eligible messages with their accompanying text and credits the sender without pinging them. Hachi needs permission to delete the original and leaves messages with attachments intact.

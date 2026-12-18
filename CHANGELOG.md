@@ -8,6 +8,7 @@ Notable changes to Hachi are documented here.
 
 ### Fixed
 
+- Avoided cascading interaction-response errors and separated `/announce` summary delivery from broadcast results.
 - Repost eligible Instagram shares with cleaned KKInstagram URLs and silent author attribution, then delete the original message.
 - Updated transitive `semver` to `7.8.6` to address a denial-of-service advisory.
 
