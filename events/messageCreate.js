@@ -10,6 +10,7 @@ const {
 	Events,
 	InteractionType,
 	MessageFlags,
+	MessageType,
 } = require(`discord.js`);
 const { CommandMonitorWhitelists, LinkConfigs, LinkFixRules, Servers } = require(`../database/dbObjects.js`);
 const { observeMessageForRaid } = require(`../utils/raidProtection.js`);
@@ -63,11 +64,17 @@ async function replyWithFixedSocialLinks(message) {
 		}
 
 		// Send first so a Discord send failure cannot erase the original message.
-		await message.channel.send({
+		const payload = {
 			allowedMentions: { parse: [], repliedUser: false },
 			content,
 			flags: MessageFlags.SuppressNotifications,
-		});
+		};
+		// Reference the parent directly. Discord falls back to a standalone post
+		// if that parent disappears before the replacement is sent.
+		if (message.type === MessageType.Reply && message.reference?.messageId) {
+			payload.reply = { messageReference: message.reference.messageId, failIfNotExists: false };
+		}
+		await message.channel.send(payload);
 		await message.delete();
 		return;
 	}
@@ -522,6 +529,7 @@ async function reportCommandUse(message, metadata, server) {
 }
 
 module.exports = {
+	replyWithFixedSocialLinks,
 	name: Events.MessageCreate,
 
 	async execute(message) {

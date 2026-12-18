@@ -760,7 +760,7 @@ async function getBirthdayGuild(client, guildId) {
 	return guild;
 }
 
-async function sendBirthdayMessage(client, config, channelId, payload) {
+async function sendBirthdayMessage(client, config, channelId, payload, { returnMessageId = false } = {}) {
 	if (!channelId) {
 		return false;
 	}
@@ -778,8 +778,10 @@ async function sendBirthdayMessage(client, config, channelId, payload) {
 		return false;
 	}
 
-	await channel.send(payload);
-	return true;
+	const message = await channel.send(payload);
+	// Reminder diagnostics need the Discord ID; other birthday sends keep the
+	// existing boolean result so their delivery/fallback flow is unchanged.
+	return returnMessageId ? { messageId: message?.id || null } : true;
 }
 
 function getPendingUpcomingBirthdayEntries(birthdays, now, maxDays = UPCOMING_BIRTHDAY_DAYS) {
@@ -831,23 +833,58 @@ async function sendPendingUpcomingBirthdayReminders(client, config, now, maxDays
 		return false;
 	}
 
-	const sent = await sendBirthdayMessage(client, config, getBirthdayChannelId(config, `week`), {
+	const channelId = getBirthdayChannelId(config, `week`);
+	const sent = await sendBirthdayMessage(client, config, channelId, {
 		allowedMentions: {
 			roles: config.weekRoleId ? [config.weekRoleId] : [],
 			users: [],
 		},
 		components: [buildCreateCardButton()],
 		content: buildUpcomingReminderContent(config, entries),
-	});
+	}, { returnMessageId: true });
 
 	if (!sent) {
 		return false;
 	}
 
+	const logMeta = {
+		guildId: config.guildId,
+		channelId,
+		messageId: sent.messageId,
+		entryCount: entries.length,
+		pid: process.pid,
+	};
+	info(`Upcoming birthday reminder accepted by Discord; saving delivery checkpoint.`, {
+		module: `birthday`,
+		meta: logMeta,
+	});
+
 	// Mark an occurrence only after Discord accepts the message so a transient
 	// delivery failure remains eligible for the next scheduled check.
-	await markBirthdayEntries(entries, `lastUpcomingReminderDate`, entry => entry.date.toISODate());
-	await config.update({ lastWeekPostDate: now.toISODate() });
+	try {
+		await markBirthdayEntries(entries, `lastUpcomingReminderDate`, entry => entry.date.toISODate());
+	} catch (err) {
+		error(`Upcoming birthday reminder was posted, but the member delivery checkpoint failed.`, err, {
+			module: `birthday`,
+			meta: logMeta,
+		});
+		throw err;
+	}
+
+	try {
+		await config.update({ lastWeekPostDate: now.toISODate() });
+	} catch (err) {
+		error(`Upcoming birthday reminder was posted, but the server delivery checkpoint failed.`, err, {
+			module: `birthday`,
+			meta: logMeta,
+		});
+		throw err;
+	}
+
+	info(`Upcoming birthday reminder delivery checkpoint saved.`, {
+		module: `birthday`,
+		meta: logMeta,
+	});
 	return true;
 }
 
@@ -1618,6 +1655,7 @@ module.exports = {
 	reverifyBirthdayCardsForGuild,
 	reverifyBirthdayCardsForUser,
 	selectBirthdayCardDeliveryGuild,
+	sendPendingUpcomingBirthdayReminders,
 	sendLateBirthdayCard,
 	shouldSendLateBirthdayCard,
 	transferBirthdayCardsFromGuild,
