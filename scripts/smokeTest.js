@@ -613,6 +613,108 @@ async function validateManagerAnnouncementWarnings() {
 	}
 }
 
+async function validateExpiredInteractionHandling() {
+	const logger = require(resolveProject(`utils`, `writeLog.js`));
+	const { isInteractionResponseClosedError, isUnknownInteractionError } = requireFresh(`utils`, `interactionErrors.js`);
+	const originalWarn = logger.warn;
+	const originalError = logger.error;
+	const warnings = [];
+	const errors = [];
+
+	const expiredInteraction = Object.assign(new Error(`Unknown interaction`), { code: 10062 });
+
+	function createInteraction(commandName, execute, replyError = null) {
+		const replies = [];
+
+		return {
+			interaction: {
+				id: `${commandName}-interaction`,
+				commandName,
+				client: { commands: new Map([[commandName, { execute }]]) },
+				deferred: false,
+				isAutocomplete: () => false,
+				isButton: () => false,
+				isChannelSelectMenu: () => false,
+				isChatInputCommand: () => true,
+				isMessageContextMenuCommand: () => false,
+				isModalSubmit: () => false,
+				isRoleSelectMenu: () => false,
+				isStringSelectMenu: () => false,
+				replied: false,
+				async reply() {
+					replies.push(`reply`);
+					if (replyError) {
+						throw replyError;
+					}
+				},
+				async followUp() {
+					replies.push(`followUp`);
+				},
+			},
+			replies,
+		};
+	}
+
+	try {
+		logger.warn = message => warnings.push(String(message));
+		logger.error = message => errors.push(String(message));
+		assert(isUnknownInteractionError(expiredInteraction) &&
+			isInteractionResponseClosedError(expiredInteraction) &&
+			isInteractionResponseClosedError({ code: 40060 }),
+		`Interaction expiry errors were not classified as unrecoverable responses.`);
+
+		const event = requireFresh(`events`, `eventsInteractionCreate.js`);
+		const expiredCommand = createInteraction(`announce`, async () => {
+			throw expiredInteraction;
+		});
+		await event.execute(expiredCommand.interaction);
+		assert(errors.length === 0 && expiredCommand.replies.length === 0 &&
+			warnings.some(message => message.includes(`expired before Hachi could respond`)),
+		`An expired interaction still produced an error or a second response attempt.`);
+
+		const failedReply = createInteraction(`announce`, async () => {
+			throw new Error(`broadcast failed`);
+		}, expiredInteraction);
+		await event.execute(failedReply.interaction);
+		assert(errors.length === 1 && errors[0] === `Error executing announce` &&
+			failedReply.replies.join(`,`) === `reply` &&
+			warnings.some(message => message.includes(`no longer available`)),
+		`A failed error response to an expired interaction produced cascading error logs.`);
+
+		const announce = requireFresh(`commands`, `globalCommands`, `admin`, `announce.js`);
+		const deliveredMessages = [];
+		await announce.deliverResultMessages({
+			async editReply(payload) {
+				deliveredMessages.push(payload.content);
+			},
+			async followUp(payload) {
+				assert(payload.flags === 64, `Follow-up result messages should stay ephemeral.`);
+				deliveredMessages.push(payload.content);
+			},
+		}, [`first`, `second`]);
+		assert(deliveredMessages.join(`,`) === `first,second`,
+			`Announcement result summaries did not use editReply and followUp.`);
+
+		const expiredResultInteraction = {
+			async editReply() {
+				throw expiredInteraction;
+			},
+			async followUp() {
+				assert(false, `Expired announcement results should not attempt follow-ups.`);
+			},
+		};
+		const warningCountBeforeResults = warnings.length;
+		const errorCountBeforeResults = errors.length;
+		await announce.deliverResultMessages(expiredResultInteraction, [`summary`]);
+		assert(errors.length === errorCountBeforeResults &&
+			warnings.slice(warningCountBeforeResults).some(message => message.includes(`Patch-note broadcast completed`)),
+		`An expired announce interaction was reported as a broadcast failure.`);
+	} finally {
+		logger.warn = originalWarn;
+		logger.error = originalError;
+	}
+}
+
 async function validateRaidAuditExplicitAllowFiltering() {
 	const { ChannelType, PermissionFlagsBits, PermissionsBitField } = require(`discord.js`);
 	const raidProtection = requireFresh(`utils`, `raidProtection.js`);
@@ -1875,6 +1977,7 @@ function validatePureHelpers() {
 		fixSocialUrl,
 		normalizeDomain,
 		RECOMMENDED_FIX_RULES,
+		rewriteInstagramShare,
 	} = requireFresh(`utils`, `socialLinks.js`);
 	const { findKickVodUrl } = requireFresh(`modules`, `getKick.js`);
 	const {
@@ -1911,6 +2014,11 @@ function validatePureHelpers() {
 		`https://www.instagram.com/reel/DbAO3edgEWh/?igsh=one`,
 		`https://www.instagram.com/reel/DbAO3edgEWh/?igsh=duplicate`,
 	].join(`\n`), RECOMMENDED_FIX_RULES);
+	assert(
+		rewriteInstagramShare(`Watch this: [reel](https://www.instagram.com/reel/example/?igsh=tracking)`, RECOMMENDED_FIX_RULES) ===
+		`Watch this: [reel](https://www.kkinstagram.com/reel/example/)`,
+		`Instagram replacement must preserve accompanying text and Markdown.`,
+	);
 
 	assert(fixedSocialLinks.links.length === 2, `Social-link fixing did not remove a canonical duplicate.`);
 	assert(
@@ -5121,6 +5229,7 @@ async function main() {
 	await test(`managed Twitch verification panels move, repair, and remove safely`, validateManagedTwitchVerificationPanelLifecycle);
 	await test(`/setup Hachi Updates stores primitive channel IDs`, validateAnnouncementChannelIdNormalization);
 	await test(`failed Hachi Updates deliveries warn server managers privately`, validateManagerAnnouncementWarnings);
+	await test(`expired interactions do not trigger cascading error replies`, validateExpiredInteractionHandling);
 	await test(`/raid audit filters non-risky explicit allows`, validateRaidAuditExplicitAllowFiltering);
 	await test(`component handlers have routable customId prefixes`, assertComponentHandlersAreRoutable);
 	await test(`Modmail panels, numbering, and role access expose valid contracts`, validateModmailContracts);

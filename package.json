@@ -30,7 +30,7 @@
   },
   "name": "Hachi",
   "description": "A Discord bot for Twitch and Kick live notifications, Modmail, raid protection, reaction roles, birthdays, and server utilities.",
-  "version": "3.14.0",
+  "version": "3.14.1",
   "main": "index.js",
   "scripts": {
     "start": "node .",
