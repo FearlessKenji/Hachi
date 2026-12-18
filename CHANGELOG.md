@@ -4,6 +4,13 @@ Notable changes to Hachi are documented here.
 
 ## Unreleased
 
+## v3.14.1 - 2026-12-17
+
+### Fixed
+
+- Repost eligible Instagram shares with cleaned KKInstagram URLs and silent author attribution, then delete the original message.
+- Updated transitive `semver` to `7.8.6` to address a denial-of-service advisory.
+
 ## v3.14.0 - 2026-12-15
 
 ### Added

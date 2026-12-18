@@ -1875,6 +1875,7 @@ function validatePureHelpers() {
 		fixSocialUrl,
 		normalizeDomain,
 		RECOMMENDED_FIX_RULES,
+		rewriteInstagramShare,
 	} = requireFresh(`utils`, `socialLinks.js`);
 	const { findKickVodUrl } = requireFresh(`modules`, `getKick.js`);
 	const {
@@ -1911,6 +1912,11 @@ function validatePureHelpers() {
 		`https://www.instagram.com/reel/DbAO3edgEWh/?igsh=one`,
 		`https://www.instagram.com/reel/DbAO3edgEWh/?igsh=duplicate`,
 	].join(`\n`), RECOMMENDED_FIX_RULES);
+	assert(
+		rewriteInstagramShare(`Watch this: [reel](https://www.instagram.com/reel/example/?igsh=tracking)`, RECOMMENDED_FIX_RULES) ===
+		`Watch this: [reel](https://www.kkinstagram.com/reel/example/)`,
+		`Instagram replacement must preserve accompanying text and Markdown.`,
+	);
 
 	assert(fixedSocialLinks.links.length === 2, `Social-link fixing did not remove a canonical duplicate.`);
 	assert(

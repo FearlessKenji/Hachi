@@ -90,6 +90,23 @@ function formatFixedSocialLinks(links) {
 	return links.map(link => link.url).join(`\n`);
 }
 
+function rewriteInstagramShare(content, rules) {
+	const instagramRules = rules.filter(rule =>
+		/(?:^|\.)instagram\.com$/u.test(rule.sourceDomain) && /^(?:www\.)?kkinstagram\.com$/u.test(rule.targetDomain),
+	);
+	let changed = false;
+	const rewritten = content.replaceAll(URL_PATTERN, candidate => {
+		const url = trimUrlCandidate(candidate);
+		const fixed = fixSocialUrl(url, instagramRules);
+		if (!fixed) {
+			return candidate;
+		}
+		changed = true;
+		return fixed.url + candidate.slice(url.length);
+	});
+	return changed ? rewritten : null;
+}
+
 function buildFixedSocialLinks(content, rules, options) {
 	const links = extractFixedSocialLinks(content, rules, options);
 	return { content: formatFixedSocialLinks(links), links };
@@ -103,4 +120,5 @@ module.exports = {
 	fixSocialUrl,
 	formatFixedSocialLinks,
 	normalizeDomain,
+	rewriteInstagramShare,
 };

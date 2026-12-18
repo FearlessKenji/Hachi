@@ -13,7 +13,7 @@ const {
 } = require(`discord.js`);
 const { CommandMonitorWhitelists, LinkConfigs, LinkFixRules, Servers } = require(`../database/dbObjects.js`);
 const { observeMessageForRaid } = require(`../utils/raidProtection.js`);
-const { buildFixedSocialLinks } = require(`../utils/socialLinks.js`);
+const { buildFixedSocialLinks, rewriteInstagramShare } = require(`../utils/socialLinks.js`);
 const { enforceEntryChannel } = require(`../utils/modmail.js`);
 const { error, info } = require(`../utils/writeLog.js`);
 
@@ -53,6 +53,24 @@ async function replyWithFixedSocialLinks(message) {
 	}
 
 	const rules = await LinkFixRules.findAll({ raw: true, where: { guildId: message.guild.id } });
+	const instagramShare = rewriteInstagramShare(message.content, rules);
+	if (instagramShare !== null) {
+		const content = `<@${message.author.id}> posted: ${instagramShare}`;
+		// Preserve messages with media or other content a text repost cannot carry.
+		if (!message.deletable || message.attachments.size || message.stickers.size || message.poll ||
+			message.messageSnapshots?.size || message.components.length || message.hasThread || content.length > 2000) {
+			return;
+		}
+
+		// Send first so a Discord send failure cannot erase the original message.
+		await message.channel.send({
+			allowedMentions: { parse: [], repliedUser: false },
+			content,
+			flags: MessageFlags.SuppressNotifications,
+		});
+		await message.delete();
+		return;
+	}
 	const result = buildFixedSocialLinks(message.content, rules);
 
 	if (!result.links.length) {
