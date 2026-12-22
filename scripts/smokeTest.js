@@ -1038,8 +1038,10 @@ function validateDatabaseModels() {
 
 async function validateReusableChannelIds() {
 	const Sequelize = require(`sequelize`);
+	const { createBetterSqliteSequelizeModule } = requireFresh(`database`, `sqlcipherSqlite3.js`);
+	const dialectModule = createBetterSqliteSequelizeModule({ encrypted: false });
 	const { findReusableChannelId } = requireFresh(`database`, `channelIds.js`);
-	const database = new Sequelize({ dialect: `sqlite`, storage: `:memory:`, logging: false });
+	const database = new Sequelize({ dialect: `sqlite`, dialectModule, storage: `:memory:`, logging: false });
 
 	try {
 		for (const table of [`channels`, `streamChannelIdentities`, `kickLiveSessions`, `pendingStreamVods`]) {
@@ -1064,8 +1066,10 @@ async function validateReusableChannelIds() {
 
 async function validateOneOpenModmailTicketIndex() {
 	const Sequelize = require(`sequelize`);
+	const { createBetterSqliteSequelizeModule } = requireFresh(`database`, `sqlcipherSqlite3.js`);
+	const dialectModule = createBetterSqliteSequelizeModule({ encrypted: false });
 	const { ensureOneOpenModmailTicketIndex } = requireFresh(`database`, `dbInit.js`);
-	const database = new Sequelize({ dialect: `sqlite`, storage: `:memory:`, logging: false });
+	const database = new Sequelize({ dialect: `sqlite`, dialectModule, storage: `:memory:`, logging: false });
 
 	try {
 		await database.query(`CREATE TABLE modmailTickets (id INTEGER PRIMARY KEY, guildId TEXT, openerId TEXT, status TEXT)`);
@@ -1092,20 +1096,13 @@ async function validateOneOpenModmailTicketIndex() {
 }
 
 async function auditIsolatedDatabase() {
-	const sqlite3 = require(`sqlite3`).verbose();
+	const BetterSqlite3 = require(`better-sqlite3-multiple-ciphers`);
 	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `hachi-schema-audit-`));
 	const dbPath = path.join(tempDir, `audit.sqlite`);
 
 	try {
-		await new Promise((resolve, reject) => {
-			const database = new sqlite3.Database(dbPath, openError => {
-				if (openError) {
-					reject(openError);
-					return;
-				}
-				database.close(closeError => closeError ? reject(closeError) : resolve());
-			});
-		});
+		const database = new BetterSqlite3(dbPath);
+		database.close();
 
 		// Build and inspect a disposable schema. Smoke testing must never open an
 		// installation's database, even when no journal sidecars are visible.
@@ -1508,7 +1505,6 @@ function validateRuntimeDependencies() {
 		`he`,
 		`luxon`,
 		`sequelize`,
-		`sqlite3`,
 		`tar`,
 		`ws`,
 	];
@@ -1516,8 +1512,6 @@ function validateRuntimeDependencies() {
 	for (const dependency of dependencies) {
 		require(dependency);
 	}
-
-	require(`sqlite3`).verbose();
 }
 
 function restoreEnvValue(key, value) {
@@ -1755,7 +1749,7 @@ async function validateSqliteForcedConnectionCleanup() {
 }
 
 async function validateDatabaseEncryptionConversion() {
-	const sqlite3 = require(`sqlite3`).verbose();
+	const BetterSqlite3 = require(`better-sqlite3-multiple-ciphers`);
 	const {
 		convertPlainDatabaseToEncrypted,
 		databaseFileStatus,
@@ -1774,23 +1768,16 @@ async function validateDatabaseEncryptionConversion() {
 	const key = `smoke-convert-${Date.now()}`;
 
 	try {
-		await new Promise((resolve, reject) => {
-			const db = new sqlite3.Database(plainPath, error => {
-				if (error) {
-					reject(error);
-					return;
-				}
-
-				db.exec(
-					`CREATE TABLE sample (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT NOT NULL);
-					INSERT INTO sample (value) VALUES ('ok');
-					PRAGMA user_version = 23;`,
-					execError => {
-						db.close(closeError => execError || closeError ? reject(execError || closeError) : resolve());
-					},
-				);
-			});
-		});
+		const db = new BetterSqlite3(plainPath);
+		try {
+			db.exec(
+				`CREATE TABLE sample (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT NOT NULL);
+				INSERT INTO sample (value) VALUES ('ok');
+				PRAGMA user_version = 23;`,
+			);
+		} finally {
+			db.close();
+		}
 
 		const result = convertPlainDatabaseToEncrypted({
 			key,
@@ -5283,6 +5270,7 @@ async function main() {
 	await test(`Kick channel slugs batch without cross-matching or retry storms`, validateKickSlugBatching);
 	await test(`Kick user profiles batch by exact ID and isolate bad requests`, validateKickUserBatching);
 	await test(`Kick shares live user profiles across servers`, validateKickSharedProfilesAcrossGuilds);
+	await requireFresh(`scripts`, `securityReliabilityTests.js`).runSecurityReliabilityTests(test);
 	await test(`git hygiene checks pass`, validateGitHygiene);
 
 	if (dbObjects?.sequelize) {

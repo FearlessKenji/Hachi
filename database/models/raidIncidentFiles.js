@@ -60,12 +60,19 @@ module.exports = (sequelize, DataTypes) => {
 		indexes: [
 			{
 				fields: [`incidentId`],
+				name: `raidIncidentFilesIncident`,
 			},
 			{
 				fields: [`guildId`, `hash`],
+				name: `raidIncidentFilesGuildHash`,
 			},
 			{
 				fields: [`messageId`],
+				name: `raidIncidentFilesMessage`,
+			},
+			{
+				fields: [`incidentId`, `hash`],
+				name: `raidIncidentFilesIncidentHash`,
 			},
 		],
 	});

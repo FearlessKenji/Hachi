@@ -12,6 +12,8 @@ try {
 	require(`dotenv/config`);
 	require(`./config/secretEncryption.js`).decryptEnvSecrets(process.env, { cwd: process.cwd() });
 	require(`./config/configCheck.js`);
+	// Clear one-time master secret decryption key from process.env after startup.
+	delete process.env.HACHI_SECRETS_KEY;
 } catch (err) {
 	// PM2's stop_exit_codes treats 78 as a configuration/startup failure.
 	console.error(`Failed to load startup configuration:`, err);
@@ -106,12 +108,22 @@ try {
 			GatewayIntentBits.MessageContent,
 		],
 		partials: [
+			Partials.GuildMember,
 			Partials.Message,
 			Partials.Reaction,
 			Partials.User,
 		],
 	});
 	client.requestShutdown = shutdown;
+
+	// Attach Discord client/shard error handlers so transient gateway errors log
+	// instead of throwing uncaught EventEmitter errors that terminate the bot.
+	client.on(Events.Error, err => {
+		error(`Discord client error:`, err, { module: `discord` });
+	});
+	client.on(Events.ShardError, (err, shardId) => {
+		error(`Discord shard ${shardId} error:`, err, { module: `discord` });
+	});
 
 	client.cronJobs = createCronJobs(client);
 
@@ -121,6 +133,9 @@ try {
 
 	for (const filePath of getCommandFiles()) {
 		const command = loadCommand(filePath);
+		if (client.commands.has(command.data.name)) {
+			throw new Error(`Duplicate command name "${command.data.name}" found in ${filePath}.`);
+		}
 		client.commands.set(command.data.name, command);
 	}
 
@@ -129,6 +144,9 @@ try {
 
 	for (const file of fs.readdirSync(eventsPath).filter(f => f.endsWith(`.js`))) {
 		const event = require(path.join(eventsPath, file));
+		if (!event?.name || typeof event.execute !== `function`) {
+			throw new Error(`Event module ${file} must export both name and execute().`);
+		}
 		const listener = (...args) => executeEvent(event, ...args);
 
 		if (event.once) {
@@ -183,9 +201,15 @@ function shutdown(reason = `signal`) {
 	return shutdownPromise;
 }
 
-// Termination signals
+// Termination signals and Windows PM2 IPC shutdown message.
 for (const signal of [`SIGINT`, `SIGTERM`, `SIGUSR2`]) {
 	process.on(signal, () => {
 		void shutdown(signal);
 	});
 }
+
+process.on(`message`, msg => {
+	if (msg === `shutdown`) {
+		void shutdown(`pm2-message`);
+	}
+});

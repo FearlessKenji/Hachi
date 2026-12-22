@@ -4,6 +4,7 @@ const fs = require(`node:fs`);
 const os = require(`node:os`);
 const path = require(`node:path`);
 const { Buffer } = require(`node:buffer`);
+const { resolveKeyFilePath: resolveSharedKeyFilePath } = require(`../config/secretEncryption.js`);
 
 // Shared database protection helpers. Hachi runtime, HachiGen, smoke tests, and
 // database tooling all use this file so encryption behavior stays consistent.
@@ -88,22 +89,8 @@ function isEncryptedDatabaseRuntimeEnabled(value) {
 	return [`encrypted`, `runtime`, `active`].includes(String(value || ``).trim().toLowerCase());
 }
 
-function resolveKeyFilePath(value, cwd = process.cwd()) {
-	const raw = String(value || ``).trim();
-
-	if (!raw) {
-		return ``;
-	}
-
-	if (raw === `~`) {
-		return process.env.HOME || process.env.USERPROFILE || os.homedir() || raw;
-	}
-
-	if (raw.startsWith(`~/`) || raw.startsWith(`~\\`)) {
-		return path.join(process.env.HOME || process.env.USERPROFILE || os.homedir() || `.`, raw.slice(2));
-	}
-
-	return path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
+function resolveKeyFilePath(value, cwd = process.cwd(), env = process.env) {
+	return resolveSharedKeyFilePath(value, cwd, env);
 }
 
 // Database keys can be direct env values or file pointers. The file-pointer path
@@ -118,7 +105,7 @@ function readDatabaseKeyFromEnv(env = process.env, cwd = process.cwd()) {
 		};
 	}
 
-	const keyFilePath = resolveKeyFilePath(env.HACHI_DB_KEY_FILE, cwd);
+	const keyFilePath = resolveKeyFilePath(env.HACHI_DB_KEY_FILE, cwd, env);
 
 	if (!keyFilePath) {
 		return {
@@ -127,8 +114,15 @@ function readDatabaseKeyFromEnv(env = process.env, cwd = process.cwd()) {
 		};
 	}
 
+	let keyText;
+	try {
+		keyText = fs.readFileSync(keyFilePath, `utf8`).trim();
+	} catch (err) {
+		throw new Error(`Could not read HACHI_DB_KEY_FILE (${keyFilePath}): ${err.message}`, { cause: err });
+	}
+
 	return {
-		key: fs.readFileSync(keyFilePath, `utf8`).trim(),
+		key: keyText,
 		keyFilePath,
 		source: `file`,
 	};
@@ -137,14 +131,14 @@ function readDatabaseKeyFromEnv(env = process.env, cwd = process.cwd()) {
 function readDatabaseKeyFromEnvFile(envPath = path.resolve(`.env`), baseEnv = process.env, cwd = process.cwd()) {
 	const parsedEnv = fs.existsSync(envPath) ? parseDotEnvContent(fs.readFileSync(envPath, `utf8`)) : {};
 	return readDatabaseKeyFromEnv({
-		...baseEnv,
 		...parsedEnv,
+		...baseEnv,
 	}, cwd);
 }
 
-// Fingerprints are metadata only. They let HachiGen say "this backup was made
-// with the current key" without storing the key or trying to decrypt every time.
-function databaseKeyFingerprint(key) {
+const KEY_FINGERPRINT_CACHE = new Map();
+
+function legacyDatabaseKeyFingerprint(key) {
 	const normalizedKey = String(key || ``).trim();
 
 	if (!normalizedKey) {
@@ -159,8 +153,51 @@ function databaseKeyFingerprint(key) {
 		.digest(`hex`)}`;
 }
 
+// Fingerprints are metadata only. Use scrypt so backup .meta.json files cannot
+// be brute-forced at raw SHA-256 speed if a user chooses a passphrase, while
+// retaining legacy sha256 verification for older HachiGen backup sidecars.
+function databaseKeyFingerprint(key) {
+	const normalizedKey = String(key || ``).trim();
+
+	if (!normalizedKey) {
+		return ``;
+	}
+
+	const cached = KEY_FINGERPRINT_CACHE.get(normalizedKey);
+	if (cached) {
+		return cached;
+	}
+
+	const derived = crypto.scryptSync(normalizedKey, KEY_FINGERPRINT_CONTEXT, 32, {
+		N: 16384,
+		p: 1,
+		r: 8,
+	}).toString(`hex`);
+	const fingerprint = `scrypt:${derived}`;
+	KEY_FINGERPRINT_CACHE.set(normalizedKey, fingerprint);
+	if (KEY_FINGERPRINT_CACHE.size > 16) {
+		KEY_FINGERPRINT_CACHE.delete(KEY_FINGERPRINT_CACHE.keys().next().value);
+	}
+	return fingerprint;
+}
+
+function databaseKeyFingerprintMatches(key, storedFingerprint) {
+	const target = String(storedFingerprint || ``).trim();
+	const normalizedKey = String(key || ``).trim();
+	if (!target || !normalizedKey) {
+		return false;
+	}
+
+	const expected = target.startsWith(`sha256:`) ?
+		legacyDatabaseKeyFingerprint(normalizedKey) :
+		databaseKeyFingerprint(normalizedKey);
+	const left = Buffer.from(target, `utf8`);
+	const right = Buffer.from(expected, `utf8`);
+	return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
 function databaseKeyFingerprintPreview(fingerprint) {
-	const normalized = String(fingerprint || ``).replace(/^sha256:/u, ``);
+	const normalized = String(fingerprint || ``).replace(/^(?:scrypt|sha256):/u, ``);
 	return normalized ? normalized.slice(0, 12) : ``;
 }
 
@@ -279,7 +316,7 @@ function describeDatabaseBackup({
 		};
 	}
 
-	if (backupFingerprint && currentFingerprint && backupFingerprint === currentFingerprint) {
+	if (backupFingerprint && currentFingerprint && databaseKeyFingerprintMatches(currentKey, backupFingerprint)) {
 		return {
 			...base,
 			detail: `Backup metadata matches the current database key.`,
@@ -289,7 +326,7 @@ function describeDatabaseBackup({
 		};
 	}
 
-	if (backupFingerprint && currentFingerprint && backupFingerprint !== currentFingerprint) {
+	if (backupFingerprint && currentFingerprint && !databaseKeyFingerprintMatches(currentKey, backupFingerprint)) {
 		return {
 			...base,
 			detail: `Backup metadata points to a different database key.`,
@@ -508,12 +545,6 @@ function loadCipherDriver(root = process.cwd()) {
 	return require(modulePath);
 }
 
-// Keep SQL quoting local to PRAGMA application. Database keys are strings, not
-// identifiers, so quoteSqlString escapes single quotes for SQLCipher PRAGMA key.
-function quoteSqlString(value) {
-	return `'${String(value || ``).replace(/'/gu, `''`)}'`;
-}
-
 function quoteSqlIdentifier(value) {
 	return `"${String(value || ``).replace(/"/gu, `""`)}"`;
 }
@@ -521,7 +552,8 @@ function quoteSqlIdentifier(value) {
 function applySqlCipherPragmas(db, key) {
 	db.pragma(`cipher='sqlcipher'`);
 	db.pragma(`legacy=4`);
-	db.pragma(`key=${quoteSqlString(key)}`);
+	// Use native binary key binding instead of interpolating secrets into SQL text.
+	db.key(Buffer.from(String(key || ``), `utf8`));
 }
 
 // Central open helper for every direct SQLCipher connection. Callers should use
@@ -532,6 +564,8 @@ function openSqlCipherDatabase({
 	key,
 	readonly = false,
 	root = process.cwd(),
+	timeout = 5000,
+	wal = false,
 } = {}) {
 	const normalizedKey = String(key || ``).trim();
 
@@ -547,8 +581,14 @@ function openSqlCipherDatabase({
 	const db = new Database(dbPath, {
 		fileMustExist: Boolean(fileMustExist),
 		readonly: Boolean(readonly),
+		timeout: Math.max(0, Number(timeout) || 0),
 	});
 	applySqlCipherPragmas(db, normalizedKey);
+
+	if (wal && !readonly && dbPath !== `:memory:`) {
+		db.pragma(`journal_mode = WAL`);
+		db.pragma(`synchronous = NORMAL`);
+	}
 
 	return db;
 }
@@ -617,11 +657,15 @@ function copySqliteRows(sourceDb, targetDb, tableName) {
 }
 
 function copySqliteSequence(sourceDb, targetDb) {
-	if (!sqliteTableExists(sourceDb, `sqlite_sequence`) || !sqliteTableExists(targetDb, `sqlite_sequence`)) {
+	if (!sqliteTableExists(sourceDb, `sqlite_sequence`)) {
 		return;
 	}
 
 	const sequenceRows = sourceDb.prepare(`SELECT name, seq FROM sqlite_sequence`).all();
+	if (!sequenceRows.length || !sqliteTableExists(targetDb, `sqlite_sequence`)) {
+		return;
+	}
+
 	const insertSequence = targetDb.prepare(`INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`);
 
 	targetDb.exec(`DELETE FROM sqlite_sequence`);
@@ -696,7 +740,7 @@ function rekeyEncryptedDatabase({
 			key: normalizedOldKey,
 			root,
 		});
-		db.pragma(`rekey=${quoteSqlString(normalizedNewKey)}`);
+		db.rekey(Buffer.from(normalizedNewKey, `utf8`));
 	} finally {
 		if (db) {
 			db.close();
@@ -732,8 +776,37 @@ function temporarySiblingPath(filePath, label) {
 }
 
 function replaceFileFromTemp(tempPath, targetPath) {
-	fs.copyFileSync(tempPath, targetPath);
-	fs.rmSync(tempPath, { force: true });
+	// Prefer atomic sibling rename so an interrupted copy can never truncate
+	// database.sqlite in place. Fall back to a reversible swap on Windows if needed.
+	try {
+		fs.renameSync(tempPath, targetPath);
+		return;
+	} catch (renameErr) {
+		if (!fs.existsSync(targetPath)) {
+			throw renameErr;
+		}
+	}
+
+	const previousPath = temporarySiblingPath(targetPath, `previous`);
+	fs.renameSync(targetPath, previousPath);
+	try {
+		fs.renameSync(tempPath, targetPath);
+	} catch (swapErr) {
+		try {
+			if (!fs.existsSync(targetPath) && fs.existsSync(previousPath)) {
+				fs.renameSync(previousPath, targetPath);
+			}
+		} catch {
+			// Preserve the original swap error.
+		}
+		throw swapErr;
+	}
+
+	try {
+		fs.rmSync(previousPath, { force: true });
+	} catch {
+		// Cleanup of the replaced copy should not fail a completed swap.
+	}
 }
 
 function encryptPlainDatabaseInPlace({
@@ -750,11 +823,14 @@ function encryptPlainDatabaseInPlace({
 			sourcePath: dbPath,
 			targetPath: tempPath,
 		});
+		removeDatabaseSidecars(dbPath);
+		removeDatabaseSidecars(tempPath);
 		replaceFileFromTemp(tempPath, dbPath);
 		removeDatabaseSidecars(dbPath);
 		return result;
 	} catch (error) {
 		try {
+			removeDatabaseSidecars(tempPath);
 			if (fs.existsSync(tempPath)) {
 				fs.rmSync(tempPath, { force: true });
 			}
@@ -1239,6 +1315,7 @@ module.exports = {
 	databaseBackupMetadataPath,
 	databaseBackupRotationSummary,
 	databaseKeyFingerprint,
+	databaseKeyFingerprintMatches,
 	databaseKeyFingerprintPreview,
 	CIPHER_DRIVER_PACKAGE,
 	cipherDriverStatus,
@@ -1248,6 +1325,7 @@ module.exports = {
 	describeDatabaseBackup,
 	isDatabaseProtectionEnabled,
 	isEncryptedDatabaseRuntimeEnabled,
+	loadCipherDriver,
 	parseDotEnvContent,
 	readDatabaseKeyFromEnv,
 	readDatabaseBackupMetadata,

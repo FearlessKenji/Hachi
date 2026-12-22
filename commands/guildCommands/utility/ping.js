@@ -21,6 +21,6 @@ module.exports = {
 
 	async execute(interaction) {
 		const sent = await interaction.reply({ content: `Pinging...`, withResponse: true });
-		interaction.editReply(`Roundtrip latency: ${sent.resource.message.createdTimestamp - interaction.createdTimestamp}ms`);
+		await interaction.editReply(`Roundtrip latency: ${sent.resource.message.createdTimestamp - interaction.createdTimestamp}ms`);
 	},
 };

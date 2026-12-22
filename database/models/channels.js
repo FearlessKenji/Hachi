@@ -61,6 +61,10 @@ module.exports = (sequelize, DataTypes) => {
 				fields: [`channelName`, `guildId`],
 				name: `compositeIndex`,
 			},
+			{
+				fields: [`guildId`],
+				name: `channelsGuildId`,
+			},
 		],
 	});
 };

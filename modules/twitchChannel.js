@@ -9,7 +9,7 @@ const { fetchProviderApi } = require(`./providerFetch.js`);
 async function getChannel(channelName, clientID, authKey) {
 	try {
 		const res = await fetchProviderApi(
-			`https://api.twitch.tv/helix/search/channels?query=${channelName}`,
+			`https://api.twitch.tv/helix/search/channels?query=${encodeURIComponent(String(channelName || ``))}`,
 			{
 				appTokenProvider: `Twitch`,
 				headers: {
@@ -25,11 +25,11 @@ async function getChannel(channelName, clientID, authKey) {
 		}
 
 		const data = await res.json();
-		const channels = data.data || [];
+		const channels = Array.isArray(data?.data) ? data.data : [];
 
 		// Look for exact match (case-insensitive)
 		const channel = channels.find(
-			c => c.broadcaster_login.toLowerCase() === channelName.toLowerCase(),
+			c => typeof c?.broadcaster_login === `string` && c.broadcaster_login.toLowerCase() === String(channelName || ``).toLowerCase(),
 		);
 
 		return channel || false;

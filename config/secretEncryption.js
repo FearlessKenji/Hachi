@@ -168,25 +168,39 @@ function getDefaultSecretKeyFile({
 // The key file is text on purpose: it can be backed up in a password manager,
 // copied during server migration, or inspected without specialized tooling.
 function ensureSecretKeyFile(filePath, key = generateSecretKey()) {
-	fs.mkdirSync(path.dirname(filePath), { recursive: true });
+	const dirPath = path.dirname(filePath);
+	const dirExisted = fs.existsSync(dirPath);
+	fs.mkdirSync(dirPath, { recursive: true });
 
-	if (!fs.existsSync(filePath)) {
+	let generated = false;
+	try {
+		// Exclusive create prevents concurrent callers from overwriting each other's key.
 		fs.writeFileSync(filePath, `${key}\n`, {
 			encoding: `utf8`,
+			flag: `wx`,
 			mode: 0o600,
 		});
+		generated = true;
+	} catch (err) {
+		if (err.code !== `EEXIST`) {
+			throw err;
+		}
 	}
 
 	try {
-		fs.chmodSync(path.dirname(filePath), 0o700);
+		// Only restrict directories we created ourselves; never chmod arbitrary parent paths.
+		if (!dirExisted) {
+			fs.chmodSync(dirPath, 0o700);
+		}
 		fs.chmodSync(filePath, 0o600);
 	} catch {
 		// Windows ACLs and some mounted file systems may not support POSIX modes.
 	}
 
+	const storedKey = fs.readFileSync(filePath, `utf8`).trim();
 	return {
-		generated: fs.readFileSync(filePath, `utf8`).trim() === key,
-		key: fs.readFileSync(filePath, `utf8`).trim(),
+		generated,
+		key: storedKey,
 		keyFilePath: filePath,
 		source: `file`,
 	};
@@ -316,11 +330,19 @@ function decryptSecretValue(field, value, rawKey) {
 	const key = deriveEncryptionKey(rawKey);
 	const expectedKeyId = keyFingerprintFromDerivedKey(key);
 	const [, , , keyId, ivText, tagText, ciphertextText] = parts;
+	const iv = Buffer.from(ivText, `base64url`);
+	const tag = Buffer.from(tagText, `base64url`);
+
+	// Enforce standard 96-bit GCM IV and full 128-bit auth tag lengths so
+	// truncated authentication tags cannot weaken envelope integrity.
+	if (iv.length !== 12 || tag.length !== 16) {
+		throw new Error(`Could not decrypt ${field}; invalid AES-256-GCM IV or authentication tag length.`);
+	}
 
 	try {
-		const decipher = crypto.createDecipheriv(`aes-256-gcm`, key, Buffer.from(ivText, `base64url`));
+		const decipher = crypto.createDecipheriv(`aes-256-gcm`, key, iv, { authTagLength: 16 });
 		decipher.setAAD(secretAad(field));
-		decipher.setAuthTag(Buffer.from(tagText, `base64url`));
+		decipher.setAuthTag(tag);
 
 		return Buffer.concat([
 			decipher.update(Buffer.from(ciphertextText, `base64url`)),
@@ -410,8 +432,8 @@ function decryptEnvSecrets(env = process.env, {
 	};
 }
 
-// This is deliberately broad. It redacts known assignment names plus common
-// token/secret/client-id labels that may appear inside provider error objects.
+// This is deliberately broad. It redacts known assignment names, Authorization
+// headers, and common token/secret/client-id fields in both plain text and JSON.
 function redactSecretText(text) {
 	const knownFields = [
 		...SECRET_ENV_FIELDS,
@@ -419,13 +441,18 @@ function redactSecretText(text) {
 		`HACHI_DB_KEY`,
 	];
 	const assignmentPattern = new RegExp(
-		`((?:${knownFields.map(field => field.replace(/[.*+?^${}()|[\]\\]/gu, `\\$&`)).join(`|`)})=)(?:"[^"]*"|'[^']*'|\\S+)`,
+		`((?:${knownFields.map(field => field.replace(/[.*+?^${}()|[\]\\]/gu, `\\$&`)).join(`|`)})\\s*=\\s*)(?:"[^"]*"|'[^']*'|\\S+)`,
 		`giu`,
 	);
 
 	return String(text || ``)
 		.replace(assignmentPattern, `$1[redacted]`)
-		.replace(/(client(?:ID|Id|id|Secret)|token|secret)(["':=]\s*)(?:"[^"]*"|'[^']*'|[^\s,}]+)/giu, `$1$2[redacted]`);
+		.replace(/\b(Authorization\s*["']?\s*[:=]\s*["']?\s*(?:Bearer|OAuth|Bot)\s+)([^\s"',}]+)/giu, `$1[redacted]`)
+		.replace(/\b((?:Bearer|OAuth|Bot)\s+)([A-Za-z0-9._~+/-]{16,}=*)/gu, `$1[redacted]`)
+		.replace(
+			/("?(?:client(?:_?(?:id|secret))|access_token|refresh_token|bot_?token|token|secret)"?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,}\]]+)/giu,
+			`$1[redacted]`,
+		);
 }
 
 module.exports = {

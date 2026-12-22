@@ -10,9 +10,9 @@ const path = require(`node:path`);
 const fs = require(`node:fs`);
 const { DataTypes, QueryTypes } = require(`sequelize`);
 
-async function ensureBirthdayMemberLeaveColumn(database = sequelize) {
+async function ensureBirthdayMemberLeaveColumn(database = sequelize, existingTables = null) {
 	const queryInterface = database.getQueryInterface();
-	const tables = await queryInterface.showAllTables();
+	const tables = existingTables || await queryInterface.showAllTables();
 	const birthdayColumns = tables.includes(`birthdayUsers`) ?
 		await queryInterface.describeTable(`birthdayUsers`) :
 		null;
@@ -23,12 +23,13 @@ async function ensureBirthdayMemberLeaveColumn(database = sequelize) {
 			allowNull: true,
 			type: DataTypes.DATE,
 		});
+		await database.query(`CREATE INDEX IF NOT EXISTS "birthdayUsersLeftAt" ON "birthdayUsers" ("leftAt")`);
 	}
 }
 
-async function ensureBirthdayBoardRevisionColumns(database = sequelize) {
+async function ensureBirthdayBoardRevisionColumns(database = sequelize, existingTables = null) {
 	const queryInterface = database.getQueryInterface();
-	const tables = await queryInterface.showAllTables();
+	const tables = existingTables || await queryInterface.showAllTables();
 	if (!tables.includes(`birthdayConfigs`)) {
 		return;
 	}
@@ -42,6 +43,34 @@ async function ensureBirthdayBoardRevisionColumns(database = sequelize) {
 				type: DataTypes.INTEGER,
 			});
 		}
+	}
+}
+
+async function ensureRaidAdminPolicyColumns(database = sequelize, existingTables = null) {
+	const queryInterface = database.getQueryInterface();
+	const tables = existingTables || await queryInterface.showAllTables();
+	if (!tables.includes(`raidConfigs`)) {
+		return;
+	}
+	const columns = await queryInterface.describeTable(`raidConfigs`);
+	if (!columns.breakGlassRoleId) {
+		await queryInterface.addColumn(`raidConfigs`, `breakGlassRoleId`, {
+			allowNull: true,
+			type: DataTypes.STRING,
+		});
+	}
+	if (!columns.breakGlassUserIds) {
+		await queryInterface.addColumn(`raidConfigs`, `breakGlassUserIds`, {
+			allowNull: true,
+			type: DataTypes.TEXT,
+		});
+	}
+	if (!columns.staffSpamAction) {
+		await queryInterface.addColumn(`raidConfigs`, `staffSpamAction`, {
+			allowNull: false,
+			defaultValue: `alert_only`,
+			type: DataTypes.STRING,
+		});
 	}
 }
 
@@ -70,10 +99,13 @@ async function ensureOneOpenModmailTicketIndex(database = sequelize) {
 }
 
 async function dbInit() {
-	const dbPath = path.resolve(`database/database.sqlite`);
+	// Match database/dbObjects.js resolution relative to __dirname rather than cwd.
+	const dbPath = path.join(__dirname, `database.sqlite`);
 	const exists = fs.existsSync(dbPath);
-	await ensureBirthdayMemberLeaveColumn();
-	await ensureBirthdayBoardRevisionColumns();
+	const existingTables = await sequelize.getQueryInterface().showAllTables();
+	await ensureBirthdayMemberLeaveColumn(sequelize, existingTables);
+	await ensureBirthdayBoardRevisionColumns(sequelize, existingTables);
+	await ensureRaidAdminPolicyColumns(sequelize, existingTables);
 
 	// sequelize.sync creates missing tables for a brand-new database. Install the
 	// Modmail uniqueness guard after legacy duplicate review, then audit existing
@@ -89,4 +121,10 @@ async function dbInit() {
 	);
 }
 
-module.exports = { dbInit, ensureBirthdayMemberLeaveColumn, ensureBirthdayBoardRevisionColumns, ensureOneOpenModmailTicketIndex };
+module.exports = {
+	dbInit,
+	ensureBirthdayBoardRevisionColumns,
+	ensureBirthdayMemberLeaveColumn,
+	ensureOneOpenModmailTicketIndex,
+	ensureRaidAdminPolicyColumns,
+};

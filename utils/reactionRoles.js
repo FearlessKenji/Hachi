@@ -11,6 +11,8 @@ const { warn, error } = require(`./writeLog.js`);
 
 const REACTION_ROLE_EMBED_COLOR = 0xfee75c;
 const DEFAULT_PANEL_DESCRIPTION = `Select your roles below.`;
+// Discord enforces a hard limit of 20 unique reactions per message, so keep the
+// default emoji pool and per-panel role limit aligned at 20.
 const DEFAULT_EMOJIS = [
 	`1️⃣`,
 	`2️⃣`,
@@ -32,11 +34,6 @@ const DEFAULT_EMOJIS = [
 	`🇭`,
 	`🇮`,
 	`🇯`,
-	`🇰`,
-	`🇱`,
-	`🇲`,
-	`🇳`,
-	`🇴`,
 ];
 
 function trimForDiscord(value, limit) {
@@ -454,6 +451,9 @@ async function disablePanelsForDeletedChannel(guildId, channelId) {
 }
 
 async function handleReactionRoleReaction(reaction, user, shouldAdd) {
+	if (user.partial) {
+		await user.fetch().catch(() => null);
+	}
 	if (user.bot) {
 		return;
 	}
@@ -464,12 +464,22 @@ async function handleReactionRoleReaction(reaction, user, shouldAdd) {
 
 	const message = reaction.message;
 	const emoji = reaction.emoji.toString();
-	const item = await ReactionRoleItems.findOne({
+	const customEmojiId = reaction.emoji.id || getCustomEmojiId(emoji);
+	let item = await ReactionRoleItems.findOne({
 		where: {
 			messageId: message.id,
 			emoji,
 		},
 	});
+
+	// Fall back to matching custom emojis by ID so renaming a custom emoji does
+	// not break existing reaction-role panels.
+	if (!item && customEmojiId) {
+		const messageItems = await ReactionRoleItems.findAll({
+			where: { messageId: message.id },
+		});
+		item = messageItems.find(candidate => getCustomEmojiId(candidate.emoji) === customEmojiId) || null;
+	}
 
 	if (!item) {
 		return;
@@ -485,6 +495,10 @@ async function handleReactionRoleReaction(reaction, user, shouldAdd) {
 
 	if (!guild) {
 		return;
+	}
+
+	if (!guild.members.me) {
+		await guild.members.fetchMe().catch(() => null);
 	}
 
 	const member = await guild.members.fetch(user.id).catch(() => null);

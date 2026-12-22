@@ -106,6 +106,7 @@ async function runProviderPoll({
 		errorCount: 0,
 	};
 
+	const controller = new globalThis.AbortController();
 	const context = {
 		async stage(stage, detail = null) {
 			if (expired) {
@@ -116,9 +117,12 @@ async function runProviderPoll({
 			activeDetail = detail;
 			state.lastStage = activeStage;
 			state.lastDetail = serializeDetail(activeDetail);
-			await healthWriter(provider, { ...state });
+			if (!expired) {
+				await healthWriter(provider, { ...state });
+			}
 		},
 		isExpired: () => expired,
+		signal: controller.signal,
 	};
 
 	const execution = (async () => {
@@ -141,7 +145,9 @@ async function runProviderPoll({
 			notificationCount: Number(summary?.notificationCount) || 0,
 			errorCount: Number(summary?.errorCount) || 0,
 		});
-		await healthWriter(provider, { ...state });
+		if (!expired) {
+			await healthWriter(provider, { ...state });
+		}
 		return summary || {};
 	})();
 
@@ -149,6 +155,7 @@ async function runProviderPoll({
 		watchdogTimer = setTimeout(() => {
 			timedOut = true;
 			expired = true;
+			controller.abort(new Error(`${provider} poll watchdog expired.`));
 			const elapsedMs = Date.now() - startedAt.getTime();
 			reject(new PollWatchdogTimeoutError(
 				provider,
@@ -165,6 +172,11 @@ async function runProviderPoll({
 	} catch (err) {
 		clearTimeout(watchdogTimer);
 		expired = true;
+		// Suppress late rejections from an abandoned execution after watchdog timeout
+		// so they do not trigger unhandledRejection crash dumps.
+		if (timedOut) {
+			execution.catch(() => null);
+		}
 		Object.assign(state, {
 			lastStatus: timedOut ? `stalled` : `failed`,
 			lastStage: timedOut ? activeStage : state.lastStage,

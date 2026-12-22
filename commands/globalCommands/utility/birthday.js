@@ -21,6 +21,7 @@ const {
 } = require(`discord.js`);
 const { DateTime } = require(`luxon`);
 const {
+	BirthdayBoardRetiredMessages,
 	BirthdayCards,
 	BirthdayConfigs,
 	BirthdayUsers,
@@ -54,8 +55,72 @@ const {
 	getTimezoneRegionId,
 } = require(`../../../utils/timezones.js`);
 const { error: logError } = require(`../../../utils/writeLog.js`);
+const { createPendingSessionStore } = require(`../../../utils/pendingSessions.js`);
 
-const pendingBirthdaySetups = new Map();
+const pendingBirthdaySetups = createPendingSessionStore();
+const BIRTHDAY_DAY_ROLE_FORBIDDEN_PERMISSIONS = [
+	{ flag: PermissionFlagsBits.Administrator, label: `Administrator` },
+	{ flag: PermissionFlagsBits.ManageGuild, label: `Manage Server` },
+	{ flag: PermissionFlagsBits.ManageRoles, label: `Manage Roles` },
+	{ flag: PermissionFlagsBits.ManageChannels, label: `Manage Channels` },
+	{ flag: PermissionFlagsBits.ManageMessages, label: `Manage Messages` },
+	{ flag: PermissionFlagsBits.ModerateMembers, label: `Timeout Members` },
+	{ flag: PermissionFlagsBits.KickMembers, label: `Kick Members` },
+	{ flag: PermissionFlagsBits.BanMembers, label: `Ban Members` },
+	{ flag: PermissionFlagsBits.ManageWebhooks, label: `Manage Webhooks` },
+	{ flag: PermissionFlagsBits.MentionEveryone, label: `Mention Everyone` },
+];
+const DISCORD_CONTENT_LIMIT = 2000;
+const MEMBER_FETCH_BATCH_SIZE = 100;
+
+async function resolveBirthdayActorMember(interaction) {
+	if (interaction.member?.roles?.highest && interaction.member?.permissions) {
+		return interaction.member;
+	}
+	return interaction.guild.members.fetch(interaction.user.id).catch(() => interaction.member || null);
+}
+
+// Public birthday-board buttons let any member toggle the Day of Birthday role,
+// so reject elevated or unassignable roles at setup time and again on toggle.
+async function validateBirthdayDayRole(guild, roleOrId, { actorMember = null } = {}) {
+	const role = typeof roleOrId === `string` ?
+		guild.roles.cache.get(roleOrId) || await guild.roles.fetch(roleOrId).catch(() => null) :
+		roleOrId;
+
+	if (!role || role.id === guild.id || role.managed) {
+		return { ok: false, reason: `Choose a regular server role for Day of Birthday pings (not @everyone or a managed role).` };
+	}
+
+	const elevatedLabels = BIRTHDAY_DAY_ROLE_FORBIDDEN_PERMISSIONS
+		.filter(permission => role.permissions?.has(permission.flag))
+		.map(permission => permission.label);
+	if (elevatedLabels.length) {
+		return {
+			ok: false,
+			reason: `The Day of Birthday role is self-assignable and cannot have elevated permissions: ${elevatedLabels.join(`, `)}.`,
+		};
+	}
+
+	const botMember = guild.members.me || await guild.members.fetchMe().catch(() => null);
+	if (!botMember?.permissions?.has(PermissionFlagsBits.ManageRoles)) {
+		return { ok: false, reason: `Hachi needs Manage Roles to assign the Day of Birthday role.` };
+	}
+
+	if (role.comparePositionTo(botMember.roles.highest) >= 0) {
+		return { ok: false, reason: `The Day of Birthday role must be below Hachi's highest role.` };
+	}
+
+	if (actorMember && actorMember.id !== guild.ownerId) {
+		if (!actorMember.permissions?.has(PermissionFlagsBits.ManageRoles)) {
+			return { ok: false, reason: `You need Manage Roles to configure a self-assignable Day of Birthday role.` };
+		}
+		if (role.comparePositionTo(actorMember.roles.highest) >= 0) {
+			return { ok: false, reason: `You can only configure a Day of Birthday role below your highest role.` };
+		}
+	}
+
+	return { ok: true, role };
+}
 const textChannelTypes = [
 	ChannelType.GuildText,
 	ChannelType.GuildAnnouncement,
@@ -137,13 +202,23 @@ async function viewBirthday(interaction) {
 
 async function buildBirthdayListLines(interaction, birthdays) {
 	const birthdaysByDay = new Map();
+	const uncachedIds = [...new Set(
+		birthdays
+			.map(birthday => birthday.userId)
+			.filter(userId => !interaction.guild.members.cache.has(userId)),
+	)];
+
+	for (let index = 0; index < uncachedIds.length; index += MEMBER_FETCH_BATCH_SIZE) {
+		const batch = uncachedIds.slice(index, index + MEMBER_FETCH_BATCH_SIZE);
+		await interaction.guild.members.fetch({ user: batch }).catch(() => null);
+	}
 
 	for (const birthday of birthdays) {
 		if (!birthdaysByDay.has(birthday.day)) {
 			birthdaysByDay.set(birthday.day, []);
 		}
 
-		const member = await interaction.guild.members.fetch(birthday.userId).catch(() => null);
+		const member = interaction.guild.members.cache.get(birthday.userId) || null;
 
 		birthdaysByDay.get(birthday.day).push({
 			label: member?.displayName || birthday.userId,
@@ -161,6 +236,25 @@ async function buildBirthdayListLines(interaction, birthdays) {
 	});
 }
 
+function formatBoundedListReply(header, lines) {
+	const output = [header, ``];
+	let length = header.length + 2;
+
+	for (let index = 0; index < lines.length; index += 1) {
+		const line = lines[index];
+		const remaining = lines.length - index - 1;
+		const suffix = remaining > 0 ? `\n…and ${remaining} more day(s).` : ``;
+		if (length + line.length + 1 + suffix.length > DISCORD_CONTENT_LIMIT) {
+			output.push(`…and ${lines.length - index} more day(s).`);
+			break;
+		}
+		output.push(line);
+		length += line.length + 1;
+	}
+
+	return output.join(`\n`);
+}
+
 async function listBirthdays(interaction) {
 	const month = parseMonth(interaction.options.getString(`month`, true));
 
@@ -171,6 +265,8 @@ async function listBirthdays(interaction) {
 		});
 		return;
 	}
+
+	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
 	const birthdays = await BirthdayUsers.findAll({
 		order: [[`day`, `ASC`], [`userId`, `ASC`]],
@@ -183,18 +279,16 @@ async function listBirthdays(interaction) {
 	});
 
 	if (!birthdays.length) {
-		await interaction.reply({
+		await interaction.editReply({
 			content: `No birthdays are set for ${getMonthName(month)}.`,
-			flags: MessageFlags.Ephemeral,
 		});
 		return;
 	}
 
 	const lines = await buildBirthdayListLines(interaction, birthdays);
 
-	await interaction.reply({
-		content: `Birthdays in ${getMonthName(month)}\n\n${lines.join(`\n`)}`,
-		flags: MessageFlags.Ephemeral,
+	await interaction.editReply({
+		content: formatBoundedListReply(`Birthdays in ${getMonthName(month)}`, lines),
 	});
 }
 
@@ -837,20 +931,42 @@ function validateBirthdaySetup(pendingSetup) {
 
 async function saveBirthdaySettings(guildId, settings) {
 	const boardChannelId = settings.boardChannelId || settings.channelId;
+	const existing = await BirthdayConfigs.findByPk(guildId, { raw: true });
+	const previousBoardChannelId = existing?.boardChannelId || existing?.channelId || null;
+	const boardChannelChanged = Boolean(previousBoardChannelId && previousBoardChannelId !== boardChannelId);
+	const boardModeChanged = Boolean(existing) && Boolean(existing.boardOnlyWhenUpcoming) !== Boolean(settings.boardOnlyWhenUpcoming);
 
 	await Servers.upsert({ guildId });
+
+	// Retire any previously posted board message in the old channel so it is cleaned up
+	// instead of remaining orphaned after the board channel moves.
+	if (boardChannelChanged && existing?.boardMessageId) {
+		await BirthdayBoardRetiredMessages.findOrCreate({
+			defaults: {
+				channelId: previousBoardChannelId,
+				guildId,
+				messageId: existing.boardMessageId,
+				retiredAt: new Date(),
+			},
+			where: {
+				guildId,
+				messageId: existing.boardMessageId,
+			},
+		});
+	}
+
 	await BirthdayConfigs.upsert({
 		boardChannelId,
-		boardMessageId: settings.boardMessageId || null,
+		boardMessageId: boardChannelChanged ? null : (settings.boardMessageId || existing?.boardMessageId || null),
 		boardOnlyWhenUpcoming: Boolean(settings.boardOnlyWhenUpcoming),
 		channelId: boardChannelId,
 		dayChannelId: settings.dayChannelId || null,
 		dayRoleId: settings.dayRoleId || null,
 		guildId,
 		hour: settings.hour,
-		lastBoardPostDate: null,
-		lastDayPostDate: null,
-		lastWeekPostDate: null,
+		lastBoardPostDate: (boardChannelChanged || boardModeChanged) ? null : (existing?.lastBoardPostDate || null),
+		lastDayPostDate: existing?.lastDayPostDate || null,
+		lastWeekPostDate: existing?.lastWeekPostDate || null,
 		timezone: settings.timezone,
 		weekChannelId: settings.weekChannelId || null,
 		weekRoleId: settings.weekRoleId || null,
@@ -868,7 +984,21 @@ async function submitBirthdaySetup(interaction, setupId, pendingSetup) {
 		return;
 	}
 
-	pendingSetup.statusMessage = null;
+	const existing = await BirthdayConfigs.findByPk(pendingSetup.guildId, { raw: true });
+	if (pendingSetup.dayRoleId && pendingSetup.dayRoleId !== existing?.dayRoleId) {
+		const actorMember = await resolveBirthdayActorMember(interaction);
+		const roleCheck = await validateBirthdayDayRole(interaction.guild, pendingSetup.dayRoleId, { actorMember });
+		if (!roleCheck.ok) {
+			Object.assign(pendingSetup, {
+				currentPage: `roles`,
+				statusMessage: roleCheck.reason,
+			});
+			await updateBirthdaySetup(interaction, setupId, pendingSetup);
+			return;
+		}
+	}
+
+	Object.assign(pendingSetup, { statusMessage: null });
 	await saveBirthdaySettings(pendingSetup.guildId, pendingSetup);
 	pendingBirthdaySetups.delete(setupId);
 
@@ -951,7 +1081,18 @@ async function handleBirthdaySetupComponent(interaction, setupId, action, field)
 	} else if (action === `weekRole`) {
 		pendingSetup.weekRoleId = interaction.values[0] || null;
 	} else if (action === `dayRole`) {
-		pendingSetup.dayRoleId = interaction.values[0] || null;
+		const selectedRoleId = interaction.values[0] || null;
+		if (!selectedRoleId) {
+			Object.assign(pendingSetup, { dayRoleId: null });
+		} else {
+			const actorMember = await resolveBirthdayActorMember(interaction);
+			const roleCheck = await validateBirthdayDayRole(interaction.guild, selectedRoleId, { actorMember });
+			if (!roleCheck.ok) {
+				Object.assign(pendingSetup, { statusMessage: roleCheck.reason });
+			} else {
+				Object.assign(pendingSetup, { dayRoleId: selectedRoleId });
+			}
+		}
 	} else if (action === `toggleBoardPosting`) {
 		pendingSetup.boardOnlyWhenUpcoming = !pendingSetup.boardOnlyWhenUpcoming;
 	} else if (action === `hour`) {
@@ -998,18 +1139,21 @@ async function handleBirthdayPanelComponent(interaction, action) {
 
 async function toggleBirthdayDayRole(interaction) {
 	const config = await BirthdayConfigs.findByPk(interaction.guild.id);
-	const role = config?.dayRoleId ? interaction.guild.roles.cache.get(config.dayRoleId) : null;
+	const roleCheck = config?.dayRoleId ?
+		await validateBirthdayDayRole(interaction.guild, config.dayRoleId) :
+		{ ok: false };
 
-	// A stale or unassignable configured role should fail privately instead of
-	// exposing Discord permission errors from a public birthday-board action.
-	if (!role || role.id === interaction.guild.id || role.managed || !role.editable) {
+	// A stale, elevated, or unassignable configured role should fail privately
+	// instead of escalating privileges or exposing Discord permission errors.
+	if (!roleCheck.ok || !roleCheck.role?.editable) {
 		await interaction.reply({
-			content: `The Day of Birthday Role is unavailable or Hachi cannot assign it. Ask a server manager to check the birthday setup and role hierarchy.`,
+			content: `The Day of Birthday Role is unavailable or Hachi cannot safely assign it. Ask a server manager to check the birthday setup and role hierarchy.`,
 			flags: MessageFlags.Ephemeral,
 		});
 		return;
 	}
 
+	const role = roleCheck.role;
 	const member = await interaction.guild.members.fetch(interaction.user.id);
 	const hasRole = member.roles.cache.has(role.id);
 

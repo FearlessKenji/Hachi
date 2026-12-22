@@ -11,6 +11,14 @@ const REPLAY_ERROR_REPEAT_MS = 30 * 60 * 1000;
 const MAX_REPLAY_ERROR_KEYS = 200;
 const replayFailures = new Map();
 
+function addBoundedWarning(warningSet, key) {
+	warningSet.delete(key);
+	warningSet.add(key);
+	if (warningSet.size > MAX_REPLAY_ERROR_KEYS) {
+		warningSet.delete(warningSet.values().next().value);
+	}
+}
+
 function logReplayFailure(channelName, err) {
 	const now = Date.now();
 	const previous = replayFailures.get(channelName);
@@ -72,9 +80,14 @@ function matchesStartLabel(livestream, startLabel) {
 }
 
 async function getLatest(channelName, startLabel = null, providerStartTime = null) {
+	const safeSlug = String(channelName || ``).trim();
+	if (!safeSlug || !/^[a-z0-9_-]+$/iu.test(safeSlug)) {
+		return null;
+	}
+
 	try {
 		const res = await fetchProviderApi(
-			`https://kick.com/api/v1/channels/${channelName}`,
+			`https://kick.com/api/v1/channels/${encodeURIComponent(safeSlug)}`,
 			{
 				headers: {
 					'Accept': `application/json`,
@@ -86,9 +99,9 @@ async function getLatest(channelName, startLabel = null, providerStartTime = nul
 			const text = await res.text();
 
 			if (isSecurityPolicyBlock(res.status, text)) {
-				if (!securityPolicyWarnings.has(channelName)) {
-					warn(`Kick VoD lookup was blocked by Kick's security policy for ${channelName}.`);
-					securityPolicyWarnings.add(channelName);
+				if (!securityPolicyWarnings.has(safeSlug)) {
+					warn(`Kick VoD lookup was blocked by Kick's security policy for ${safeSlug}.`);
+					addBoundedWarning(securityPolicyWarnings, safeSlug);
 				}
 				return {
 					blocked: true,
@@ -97,18 +110,18 @@ async function getLatest(channelName, startLabel = null, providerStartTime = nul
 				};
 			}
 			if (res.status === 404) {
-				if (!missingChannelWarnings.has(channelName)) {
-					warn(`Kick's VoD endpoint returned HTTP 404 for ${channelName}; the replay lookup will be retried.`);
-					missingChannelWarnings.add(channelName);
+				if (!missingChannelWarnings.has(safeSlug)) {
+					warn(`Kick's VoD endpoint returned HTTP 404 for ${safeSlug}; the replay lookup will be retried.`);
+					addBoundedWarning(missingChannelWarnings, safeSlug);
 				}
 				return { retryable: true, url: null };
 			}
 
-			throw new Error(`HTTP ${res.status} - ${text}`);
+			throw new Error(`HTTP ${res.status} - ${text.slice(0, 240)}`);
 		}
 
 		const data = await res.json();
-		const pastStreams = Array.isArray(data.previous_livestreams) ? data.previous_livestreams : [];
+		const pastStreams = Array.isArray(data?.previous_livestreams) ? data.previous_livestreams.filter(Boolean) : [];
 		const exactStart = parseKickStartTime(providerStartTime);
 		let matchingStreams;
 		if (exactStart) {
@@ -129,23 +142,24 @@ async function getLatest(channelName, startLabel = null, providerStartTime = nul
 		const livestream = matchingStreams.length === 1 ? matchingStreams[0] : null;
 
 		if (!livestream?.video?.uuid) {
-			logReplayRecovery(channelName);
+			logReplayRecovery(safeSlug);
 			return null;
 		}
 
+		const resolvedSlug = typeof data?.slug === `string` && /^[a-z0-9_-]+$/iu.test(data.slug) ? data.slug : safeSlug;
 		const vod = {
 			title: livestream.session_title,
 			startTime: livestream.start_time || livestream.created_at || null,
-			url: `https://kick.com/${data.slug || channelName}/videos/${livestream.video.uuid}`,
+			url: `https://kick.com/${encodeURIComponent(resolvedSlug)}/videos/${encodeURIComponent(String(livestream.video.uuid))}`,
 			thumbnail: livestream.thumbnail?.src ||
 				(typeof livestream.thumbnail === `string` ? livestream.thumbnail : null) ||
 				livestream.video.thumbnail?.src ||
 				(typeof livestream.video.thumbnail === `string` ? livestream.video.thumbnail : null),
 		};
-		logReplayRecovery(channelName);
+		logReplayRecovery(safeSlug);
 		return vod;
 	} catch (err) {
-		logReplayFailure(channelName, err);
+		logReplayFailure(safeSlug, err);
 		return { retryable: true, url: null };
 	}
 }

@@ -11,9 +11,9 @@ const {
 	InteractionType,
 	MessageFlags,
 } = require(`discord.js`);
-const { CommandMonitorWhitelists, LinkConfigs, LinkFixRules, Servers } = require(`../database/dbObjects.js`);
+const { CommandMonitorWhitelists, LinkConfigs, LinkFixRules, LinkFixWhitelists, Servers } = require(`../database/dbObjects.js`);
 const { observeMessageForRaid } = require(`../utils/raidProtection.js`);
-const { buildFixedSocialLinks, rewriteInstagramShare } = require(`../utils/socialLinks.js`);
+const { buildFixedSocialLinks, hasHttpUrl, rewriteInstagramShare } = require(`../utils/socialLinks.js`);
 const { enforceEntryChannel } = require(`../utils/modmail.js`);
 const { error, info } = require(`../utils/writeLog.js`);
 
@@ -38,7 +38,7 @@ const LEAD_MOD_JENNY_REACTIONS = [
 let leadModJennyLastReactAt = 0;
 
 async function replyWithFixedSocialLinks(message) {
-	if (!message.guild || message.author?.bot || message.webhookId || !message.content) {
+	if (!message.guild || message.author?.bot || message.webhookId || !hasHttpUrl(message.content)) {
 		return;
 	}
 
@@ -52,8 +52,37 @@ async function replyWithFixedSocialLinks(message) {
 		return;
 	}
 
-	const rules = await LinkFixRules.findAll({ raw: true, where: { guildId: message.guild.id } });
-	const instagramShare = rewriteInstagramShare(message.content, rules);
+	const [rules, whitelistEntries] = await Promise.all([
+		LinkFixRules.findAll({ raw: true, where: { guildId: message.guild.id } }),
+		LinkFixWhitelists.findAll({ raw: true, where: { guildId: message.guild.id } }),
+	]);
+	if (!rules.length) {
+		return;
+	}
+
+	// Skip link fixing when the channel, sender, or one of the sender's roles is whitelisted.
+	const channelId = message.channelId || message.channel?.id || null;
+	const parentChannelId = message.channel?.isThread?.() ? message.channel.parentId : null;
+	const authorId = message.author?.id || null;
+	const memberRoleIds = message.member?.roles?.cache;
+	const isContextWhitelisted = whitelistEntries.some(entry => {
+		if (entry.type === `channel`) {
+			return entry.target === channelId || (parentChannelId && entry.target === parentChannelId);
+		}
+		if (entry.type === `user`) {
+			return entry.target === authorId;
+		}
+		if (entry.type === `role`) {
+			return Boolean(memberRoleIds?.has(entry.target));
+		}
+		return false;
+	});
+	if (isContextWhitelisted) {
+		return;
+	}
+
+	const whitelistUrls = whitelistEntries.filter(entry => entry.type === `url`);
+	const instagramShare = rewriteInstagramShare(message.content, rules, { whitelistUrls });
 	if (instagramShare !== null) {
 		const content = `<@${message.author.id}> posted: ${instagramShare}`;
 		// Preserve messages with media or other content a text repost cannot carry.
@@ -71,7 +100,7 @@ async function replyWithFixedSocialLinks(message) {
 		await message.delete();
 		return;
 	}
-	const result = buildFixedSocialLinks(message.content, rules);
+	const result = buildFixedSocialLinks(message.content, rules, { whitelistUrls });
 
 	if (!result.links.length) {
 		return;

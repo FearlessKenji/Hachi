@@ -7,7 +7,6 @@
     "he": "^2.0.0",
     "luxon": "^3.7.2",
     "sequelize": "^6.37.8",
-    "sqlite3": "^6.0.1",
     "tar": "file:vendor/tar-compat",
     "ws": "^8.23.2"
   },
@@ -16,9 +15,6 @@
     "js-yaml": "4.3.3",
     "minimatch": "11.0.13",
     "node-gyp": {
-      "tar": "$tar"
-    },
-    "sqlite3": {
       "tar": "$tar"
     },
     "undici": "6.29.2",
@@ -30,7 +26,7 @@
   },
   "name": "Hachi",
   "description": "A Discord bot for Twitch and Kick live notifications, Modmail, raid protection, reaction roles, birthdays, and server utilities.",
-  "version": "3.14.1",
+  "version": "3.15.0",
   "main": "index.js",
   "scripts": {
     "start": "node .",

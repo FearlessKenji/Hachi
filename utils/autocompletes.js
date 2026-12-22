@@ -59,13 +59,21 @@ function autocompletes(interaction) {
 
 	if (interaction.commandName === `links` && [`source`, `replacement`].includes(focusedOption.name)) {
 		const source = interaction.options.getString(`source`)?.toLowerCase();
+		const seen = new Set();
 		return RECOMMENDED_FIX_RULES
 			.filter(rule => !source || focusedOption.name === `source` || rule.sourceDomain === source)
 			.map(rule => {
 				const value = focusedOption.name === `source` ? rule.sourceDomain : rule.targetDomain;
 				return { name: `${rule.sourceDomain} → ${rule.targetDomain}`, value };
 			})
-			.filter(choice => choice.value.includes(focused));
+			.filter(choice => {
+				if (!choice.value.includes(focused) || seen.has(choice.value)) {
+					return false;
+				}
+				seen.add(choice.value);
+				return true;
+			})
+			.slice(0, 25);
 	}
 
 	return [];

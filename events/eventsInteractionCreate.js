@@ -32,15 +32,38 @@ async function sendInteractionError(interaction) {
 	}
 }
 
+async function runInteractionHandler(interaction, { errorMessage, expiredMessage, handler }) {
+	try {
+		await handler();
+	} catch (err) {
+		if (isUnknownInteractionError(err)) {
+			warn(expiredMessage);
+		} else {
+			error(errorMessage, err);
+			if (!isInteractionResponseClosedError(err)) {
+				await sendInteractionError(interaction);
+			}
+		}
+	}
+}
+
 module.exports = {
 	name: Events.InteractionCreate,
 
 	async execute(interaction) {
-
 		// Autocomplete interactions are handled before command dispatch because
 		// Discord expects an autocomplete response, not a normal slash reply.
 		if (interaction.isAutocomplete()) {
-			return interaction.respond(autocompletes(interaction));
+			try {
+				await interaction.respond(autocompletes(interaction));
+			} catch (err) {
+				if (isUnknownInteractionError(err)) {
+					warn(`Autocomplete interaction for ${interaction.commandName} expired before Hachi could respond.`);
+				} else {
+					error(`Error responding to autocomplete for ${interaction.commandName}:`, err);
+				}
+			}
+			return;
 		}
 
 		// Slash commands
@@ -52,26 +75,24 @@ module.exports = {
 				return;
 			}
 
-			try {
-				await command.execute(interaction);
-				// Delivery warnings remain private and only follow completed slash commands.
-				try {
-					await sendAnnouncementWarningToManager(interaction);
-					await sendVerificationPanelWarningToManager(interaction);
-				} catch (warningError) {
-					warn(`Could not send an update-channel warning after ${interaction.commandName}.`, warningError);
-				}
-			} catch (err) {
-				if (isUnknownInteractionError(err)) {
-					warn(`Interaction for ${interaction.commandName} expired before Hachi could respond.`);
-				} else {
-					error(`Error executing ${interaction.commandName}`, err);
-					if (!isInteractionResponseClosedError(err)) {
-						await sendInteractionError(interaction);
+			await runInteractionHandler(interaction, {
+				errorMessage: `Error executing ${interaction.commandName}`,
+				expiredMessage: `Interaction for ${interaction.commandName} expired before Hachi could respond.`,
+				handler: async () => {
+					await command.execute(interaction);
+					// Delivery warnings remain private and isolated from each other.
+					for (const [label, sendWarning] of [
+						[`update-channel`, sendAnnouncementWarningToManager],
+						[`Twitch verification panel`, sendVerificationPanelWarningToManager],
+					]) {
+						try {
+							await sendWarning(interaction);
+						} catch (warningError) {
+							warn(`Could not send a ${label} warning after ${interaction.commandName}.`, warningError);
+						}
 					}
-				}
-			}
-
+				},
+			});
 			return;
 		}
 
@@ -84,19 +105,11 @@ module.exports = {
 				return;
 			}
 
-			try {
-				await command.execute(interaction);
-			} catch (err) {
-				if (isUnknownInteractionError(err)) {
-					warn(`Interaction for ${interaction.commandName} expired before Hachi could respond.`);
-				} else {
-					error(`Error executing ${interaction.commandName}`, err);
-					if (!isInteractionResponseClosedError(err)) {
-						await sendInteractionError(interaction);
-					}
-				}
-			}
-
+			await runInteractionHandler(interaction, {
+				errorMessage: `Error executing ${interaction.commandName}`,
+				expiredMessage: `Interaction for ${interaction.commandName} expired before Hachi could respond.`,
+				handler: () => command.execute(interaction),
+			});
 			return;
 		}
 
@@ -106,53 +119,39 @@ module.exports = {
 			interaction.isButton() ||
 			interaction.isStringSelectMenu() ||
 			interaction.isChannelSelectMenu() ||
-			interaction.isRoleSelectMenu()
+			interaction.isRoleSelectMenu() ||
+			interaction.isUserSelectMenu?.()
 		) {
 			const [commandName] = interaction.customId.split(`:`);
-
 			const command = interaction.client.commands.get(commandName);
 
 			if (!command?.handleComponent) {
 				return;
 			}
 
-			try {
-				await command.handleComponent(interaction);
-			} catch (err) {
-				if (isUnknownInteractionError(err)) {
-					warn(`Interaction expired before Hachi could handle it.`);
-				} else {
-					error(`Error handling interaction:`, err);
-					if (!isInteractionResponseClosedError(err)) {
-						await sendInteractionError(interaction);
-					}
-				}
-			}
+			await runInteractionHandler(interaction, {
+				errorMessage: `Error handling interaction:`,
+				expiredMessage: `Interaction expired before Hachi could handle it.`,
+				handler: () => command.handleComponent(interaction),
+			});
+			return;
 		}
 
 		// Modal submissions route by the first customId segment, which matches the
 		// command name that opened the modal.
 		if (interaction.isModalSubmit()) {
 			const [commandName] = interaction.customId.split(`:`);
-
 			const command = interaction.client.commands.get(commandName);
 
 			if (!command?.handleModalSubmit) {
 				return;
 			}
 
-			try {
-				await command.handleModalSubmit(interaction);
-			} catch (err) {
-				if (isUnknownInteractionError(err)) {
-					warn(`Interaction expired before Hachi could handle it.`);
-				} else {
-					error(`Error handling modal submit:`, err);
-					if (!isInteractionResponseClosedError(err)) {
-						await sendInteractionError(interaction);
-					}
-				}
-			}
+			await runInteractionHandler(interaction, {
+				errorMessage: `Error handling modal submit:`,
+				expiredMessage: `Interaction expired before Hachi could handle it.`,
+				handler: () => command.handleModalSubmit(interaction),
+			});
 		}
 	},
 };

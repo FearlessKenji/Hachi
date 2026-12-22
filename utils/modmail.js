@@ -7,6 +7,7 @@ const {
 	ButtonStyle,
 	ChannelType,
 	EmbedBuilder,
+	OverwriteType,
 	PermissionFlagsBits,
 } = require(`discord.js`);
 const { Op, Transaction } = require(`sequelize`);
@@ -446,7 +447,14 @@ async function createTicket(interaction) {
 			break;
 		}
 		if (ticket.channelId) {
-			return interaction.editReply(`You already have an open ticket: <#${ticket.channelId}>`);
+			const existingChannel = interaction.guild.channels.cache.get(ticket.channelId) ||
+				await interaction.guild.channels.fetch(ticket.channelId).catch(() => null);
+			if (existingChannel) {
+				return interaction.editReply(`You already have an open ticket: <#${ticket.channelId}>`);
+			}
+			// Retire an orphaned open ticket whose Discord channel disappeared while offline.
+			await ticket.update({ channelId: null, deleteAt: null, status: ticket.storedAt ? `stored` : `deleted` });
+			continue;
 		}
 		const recovery = await recoverIncompleteTicket(interaction, ticket, config);
 		if (recovery.state === `recovered`) {
@@ -554,11 +562,41 @@ async function runTicketTransition(interaction, ticket, allowedStatuses, action)
 	}
 }
 
+function snapshotPermissionOverwrite(overwrite) {
+	if (!overwrite) {
+		return null;
+	}
+	// Capture immutable bitfields before editing because discord.js mutates cached
+	// PermissionOverwrites instances in place upon receiving CHANNEL_UPDATE.
+	return {
+		allow: overwrite.allow?.bitfield ?? 0n,
+		deny: overwrite.deny?.bitfield ?? 0n,
+		fallbackEdit: typeof overwrite.edit === `function` ? overwrite.edit.bind(overwrite) : null,
+		id: overwrite.id,
+		type: overwrite.type ?? OverwriteType.Member,
+	};
+}
+
 async function restoreOpenerOverwrite(channel, openerId, previousOverwrite, reason) {
-	// An overwrite edit merges flags. The captured object restores the exact old
-	// flags; if none existed, remove the overwrite this transition just created.
 	if (previousOverwrite) {
-		await previousOverwrite.edit({}, reason);
+		if (typeof channel.permissionOverwrites.create === `function`) {
+			const allow = previousOverwrite.allow;
+			const deny = previousOverwrite.deny;
+			const permissions = {};
+			for (const [name, bit] of Object.entries(PermissionFlagsBits)) {
+				if ((allow & bit) === bit) {
+					permissions[name] = true;
+				} else if ((deny & bit) === bit) {
+					permissions[name] = false;
+				}
+			}
+			await channel.permissionOverwrites.create(openerId, permissions, {
+				reason,
+				type: previousOverwrite.type ?? OverwriteType.Member,
+			});
+		} else if (previousOverwrite.fallbackEdit) {
+			await previousOverwrite.fallbackEdit({}, reason);
+		}
 	} else {
 		try {
 			await channel.permissionOverwrites.delete(openerId, reason);
@@ -593,12 +631,15 @@ async function closeTicket(interaction, ticket, controlMessageId) {
 		const config = await getConfig(interaction.guild.id);
 		const opener = await interaction.guild.members.fetch(ticket.openerId).catch(() => null);
 		if (!opener || !memberHasConfiguredRole(opener, config)) {
-			previousOverwrite = interaction.channel.permissionOverwrites.cache.get(ticket.openerId);
+			previousOverwrite = snapshotPermissionOverwrite(interaction.channel.permissionOverwrites.cache.get(ticket.openerId));
 			// A timed-out Discord request may still have applied. Compensation must
 			// run even when the permission call itself reports an error.
 			accessChangeAttempted = true;
-			await interaction.channel.permissionOverwrites.edit(ticket.openerId,
-				{ ViewChannel: false, SendMessages: false }, { reason: `Modmail ticket closed` });
+			await interaction.channel.permissionOverwrites.edit(
+				ticket.openerId,
+				{ ViewChannel: false, SendMessages: false },
+				{ reason: `Modmail ticket closed`, type: OverwriteType.Member },
+			);
 		}
 
 		// Reopening clears a stored snapshot. Rebuild it after revoking the opener's
@@ -707,7 +748,7 @@ async function reopenTicket(interaction, ticket) {
 			ephemeral: true,
 		});
 	}
-	const previousOverwrite = interaction.channel.permissionOverwrites.cache.get(ticket.openerId);
+	const previousOverwrite = snapshotPermissionOverwrite(interaction.channel.permissionOverwrites.cache.get(ticket.openerId));
 	let accessChangeAttempted = false;
 	try {
 		accessChangeAttempted = true;
@@ -716,7 +757,7 @@ async function reopenTicket(interaction, ticket) {
 			SendMessages: true,
 			ReadMessageHistory: true,
 			AttachFiles: true,
-		}, { reason: `Modmail ticket reopened` });
+		}, { reason: `Modmail ticket reopened`, type: OverwriteType.Member });
 		// The old closed panel remains usable until the new Close control exists.
 		await interaction.channel.send({ content: `Ticket reopened by <@${interaction.user.id}>.`, allowedMentions: { parse: [] }, components: buildOpenControls(ticket.id) });
 	} catch (err) {

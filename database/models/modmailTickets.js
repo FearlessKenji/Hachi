@@ -21,6 +21,7 @@ module.exports = (sequelize, DataTypes) => {
 			{ fields: [`guildId`, `openerId`, `status`], name: `modmailTicketsGuildOpenerStatus` },
 			{ fields: [`channelId`], name: `modmailTicketsChannel`, unique: true },
 			{ fields: [`status`, `deleteAt`], name: `modmailTicketsStatusDeleteAt` },
+			{ fields: [`guildId`, `storedAt`], name: `modmailTicketsGuildStoredAt` },
 		],
 	});
 };

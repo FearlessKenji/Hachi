@@ -147,7 +147,9 @@ function splitLongLine(line, limit) {
 		}
 
 		if (splitAt < 1) {
-			splitAt = limit;
+			chunks.push(remaining.slice(0, limit).trim());
+			remaining = remaining.slice(limit).trim();
+			continue;
 		}
 
 		chunks.push(remaining.slice(0, splitAt + 1).trim());

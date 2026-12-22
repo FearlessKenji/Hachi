@@ -15,6 +15,7 @@ const {
 } = require(`discord.js`);
 const { ReactionRoleItems, ReactionRoleMessages, Servers } = require(`../../../database/dbObjects.js`);
 const { error } = require(`../../../utils/writeLog.js`);
+const { createPendingSessionStore } = require(`../../../utils/pendingSessions.js`);
 const {
 	buildPanelEmbed,
 	buildPanelPayload,
@@ -34,7 +35,7 @@ const {
 // Pending panel edits are keyed by a generated setup ID. They live only in this
 // process because Discord component interactions arrive shortly after /reaction
 // is used; submitted panels are then saved to the database.
-const pendingPanels = new Map();
+const pendingPanels = createPendingSessionStore();
 const textChannelTypes = [
 	ChannelType.GuildText,
 	ChannelType.GuildAnnouncement,
@@ -786,12 +787,14 @@ module.exports = {
 							option
 								.setName(`title`)
 								.setDescription(`Embed title.`)
-								.setRequired(true),
+								.setRequired(true)
+								.setMaxLength(256),
 						)
 						.addStringOption(option =>
 							option
 								.setName(`message`)
-								.setDescription(`Optional text shown above the role list.`),
+								.setDescription(`Optional text shown above the role list.`)
+								.setMaxLength(2000),
 						),
 				),
 		)

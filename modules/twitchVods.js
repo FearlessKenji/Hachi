@@ -40,7 +40,7 @@ async function getForStream(userId, streamId, clientID, authKey) {
 		// A delayed archive may appear after several newer streams. Search the
 		// largest single page Twitch permits before giving up until the next poll.
 		const res = await fetchProviderApi(
-			`https://api.twitch.tv/helix/videos?user_id=${userId}&type=archive&first=100`,
+			`https://api.twitch.tv/helix/videos?user_id=${encodeURIComponent(String(userId || ``))}&type=archive&first=100`,
 			{
 				appTokenProvider: `Twitch`,
 				headers: {
@@ -51,12 +51,12 @@ async function getForStream(userId, streamId, clientID, authKey) {
 
 		if (!res.ok) {
 			const text = await res.text();
-			throw new Error(`HTTP ${res.status} - ${text}`);
+			throw new Error(`HTTP ${res.status} - ${text.slice(0, 240)}`);
 		}
 
 		const data = await res.json();
-		const videos = data.data || [];
-		const matchingVideo = videos.find(video => video.stream_id === streamId) || null;
+		const videos = Array.isArray(data?.data) ? data.data : [];
+		const matchingVideo = videos.find(video => video?.stream_id === streamId) || null;
 		logReplayRecovery(lookupKey, streamId);
 
 		return matchingVideo;

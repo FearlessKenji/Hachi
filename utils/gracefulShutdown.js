@@ -53,7 +53,7 @@ async function drainAndCloseRuntime({
 		logger.error(`Could not stop ready-event reconciliation.`, err, { module: `shutdown` });
 	}
 	try {
-		stopLogCleanup();
+		pendingWork.push(Promise.resolve(stopLogCleanup()));
 	} catch (err) {
 		logger.error(`Could not stop log maintenance.`, err, { module: `shutdown` });
 	}

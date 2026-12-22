@@ -32,9 +32,43 @@ const CARD_URL_HOSTS = new Set([
 	`www.recocards.com`,
 ]);
 const MAX_PENDING_BOARD_WARNINGS = 200;
+const IMMEDIATE_ANNOUNCEMENT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const MAX_IMMEDIATE_ANNOUNCEMENT_RECORDS = 1000;
+const DISCORD_CONTENT_LIMIT = 2000;
 let membershipReconciliationComplete = false;
 const boardWorkTails = new Map();
 const pendingBoardWarnings = new Map();
+const recentImmediateAnnouncements = new Map();
+
+function canSendImmediateBirthdayAnnouncement(guildId, userId, nowMs = Date.now()) {
+	const key = `${guildId}:${userId}`;
+	for (const [entryKey, timestamp] of recentImmediateAnnouncements) {
+		if (nowMs - timestamp >= IMMEDIATE_ANNOUNCEMENT_COOLDOWN_MS) {
+			recentImmediateAnnouncements.delete(entryKey);
+		}
+	}
+
+	const lastSentAt = recentImmediateAnnouncements.get(key);
+	return !lastSentAt || nowMs - lastSentAt >= IMMEDIATE_ANNOUNCEMENT_COOLDOWN_MS;
+}
+
+function recordImmediateBirthdayAnnouncement(guildId, userId, nowMs = Date.now()) {
+	const key = `${guildId}:${userId}`;
+	recentImmediateAnnouncements.delete(key);
+	recentImmediateAnnouncements.set(key, nowMs);
+	while (recentImmediateAnnouncements.size > MAX_IMMEDIATE_ANNOUNCEMENT_RECORDS) {
+		recentImmediateAnnouncements.delete(recentImmediateAnnouncements.keys().next().value);
+	}
+}
+
+function clampDiscordContent(text, fallbackSuffix = `\n…(truncated)`) {
+	if (text.length <= DISCORD_CONTENT_LIMIT) {
+		return text;
+	}
+
+	const allowed = Math.max(0, DISCORD_CONTENT_LIMIT - fallbackSuffix.length);
+	return `${text.slice(0, allowed).trimEnd()}${fallbackSuffix}`;
+}
 
 function warnPendingBoardUnavailable(guildId, reason) {
 	if (pendingBoardWarnings.get(guildId) === reason) {
@@ -517,7 +551,7 @@ function buildUpcomingReminderContent(config, entries) {
 		return `${formatBirthday(group.month, group.day)} (${formatDaysAway(daysAway)}): ${formatMemberList(group.userIds)}`;
 	});
 
-	return `${roleMention}Upcoming birthday${groups.length === 1 ? `` : `s`}:\n${lines.join(`\n`)}`;
+	return clampDiscordContent(`${roleMention}Upcoming birthday${groups.length === 1 ? `` : `s`}:\n${lines.join(`\n`)}`);
 }
 
 function buildCreateCardButton() {
@@ -720,7 +754,7 @@ function buildDayContent(config, birthdays, cardsByUserId = new Map()) {
 		.filter(Boolean);
 	const deliveryText = deliveryLines.length ? `\n\nBirthday card${deliveryLines.length === 1 ? `` : `s`}:\n${deliveryLines.join(`\n`)}` : ``;
 
-	return `${roleMention}Happy birthday to ${formatMemberList(userIds)}!${deliveryText}`;
+	return clampDiscordContent(`${roleMention}Happy birthday to ${formatMemberList(userIds)}!${deliveryText}`);
 }
 
 function getBirthdayNotificationUserIds(birthdays, cardsByUserId, guildId) {
@@ -1022,15 +1056,22 @@ async function announceNewlyStoredBirthday(client, guildId, userId) {
 
 	const action = getNewBirthdayAnnouncementAction(daysAway, now.hour, config.hour);
 
+	if (!action || !canSendImmediateBirthdayAnnouncement(guildId, userId)) {
+		return false;
+	}
+
+	let announced = false;
 	if (action === `birthday`) {
-		return sendPendingBirthdayAnnouncements(client, config, now, { immediate: true });
+		announced = await sendPendingBirthdayAnnouncements(client, config, now, { immediate: true });
+	} else if (action === `upcoming`) {
+		announced = await sendPendingUpcomingBirthdayReminders(client, config, now, IMMEDIATE_BIRTHDAY_REMINDER_DAYS);
 	}
 
-	if (action === `upcoming`) {
-		return sendPendingUpcomingBirthdayReminders(client, config, now, IMMEDIATE_BIRTHDAY_REMINDER_DAYS);
+	if (announced) {
+		recordImmediateBirthdayAnnouncement(guildId, userId);
 	}
 
-	return false;
+	return announced;
 }
 
 function getBirthdayBoardRefreshAction(config, entries, existingMessage, options = {}) {
@@ -1546,15 +1587,20 @@ async function processBirthdayConfig(client, config) {
 	}
 
 	const todayKey = now.toISODate();
+	const stages = [
+		[`upcoming reminders`, () => sendPendingUpcomingBirthdayReminders(client, config, now)],
+		[`day announcements`, () => sendPendingBirthdayAnnouncements(client, config, now)],
+		...(config.lastBoardPostDate !== todayKey ?
+			[[`board refresh`, () => refreshBirthdayBoard(client, config, now, { scheduled: true })]] :
+			[]),
+	];
 
-	await runBirthdayPostingStage(`upcoming reminders`, () =>
-		sendPendingUpcomingBirthdayReminders(client, config, now));
-	await runBirthdayPostingStage(`day announcements`, () =>
-		sendPendingBirthdayAnnouncements(client, config, now));
-
-	if (config.lastBoardPostDate !== todayKey) {
-		await runBirthdayPostingStage(`board refresh`, () =>
-			refreshBirthdayBoard(client, config, now, { scheduled: true }));
+	for (const [stageName, operation] of stages) {
+		try {
+			await runBirthdayPostingStage(stageName, operation);
+		} catch (err) {
+			error(`Failed birthday stage (${stageName}) for guild ${config.guildId}:`, err);
+		}
 	}
 }
 

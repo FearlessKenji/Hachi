@@ -30,13 +30,13 @@ const {
 const { findReusableChannelId } = require(`../../../database/channelIds.js`);
 const { getIdentityMap } = require(`../../../modules/streamNameMonitor.js`);
 const { error: logError } = require(`../../../utils/writeLog.js`);
-const { requireManageServer } = require(`../../../utils/commandPermissions.js`);
+const { requireManageServer, sendEphemeralNotice } = require(`../../../utils/commandPermissions.js`);
+const { createPendingSessionStore } = require(`../../../utils/pendingSessions.js`);
 
 // pendingAdds tracks the short-lived /stream add wizard. pendingStreamSetups
-// tracks the broader notification settings wizard. Both are intentionally
-// process-local because Discord component setup flows are temporary UI state.
-const pendingAdds = new Map();
-const pendingStreamSetups = new Map();
+// tracks the broader notification settings wizard. Both expire automatically.
+const pendingAdds = createPendingSessionStore();
+const pendingStreamSetups = createPendingSessionStore();
 const textChannelTypes = [
 	ChannelType.GuildText,
 	ChannelType.GuildAnnouncement,
@@ -629,8 +629,22 @@ async function listChannels(interaction) {
 		getIdentityMap(channels, `twitch`),
 		getIdentityMap(channels, `kick`),
 	]);
+	const lines = buildChannelList(channels, twitchIdentities, kickIdentities);
+	const output = [`**Stream Channels:**`];
+	let length = output[0].length;
+	for (let index = 0; index < lines.length; index += 1) {
+		const line = lines[index];
+		const remaining = lines.length - index - 1;
+		const suffix = remaining > 0 ? `\n…and ${remaining} more channel(s).` : ``;
+		if (length + 1 + line.length + suffix.length > 2000) {
+			output.push(`…and ${lines.length - index} more channel(s).`);
+			break;
+		}
+		output.push(line);
+		length += 1 + line.length;
+	}
 	await interaction.reply({
-		content: `**Stream Channels:**\n${buildChannelList(channels, twitchIdentities, kickIdentities).join(`\n`)}`,
+		content: output.join(`\n`),
 		flags: MessageFlags.Ephemeral,
 	});
 }
@@ -753,10 +767,7 @@ module.exports = {
 			}
 		} catch (err) {
 			logError(`Failed to execute command ${subcommand}:`, err);
-			await interaction.reply({
-				content: `Failed to execute command ${subcommand}.`,
-				flags: MessageFlags.Ephemeral,
-			});
+			await sendEphemeralNotice(interaction, `Failed to execute command ${subcommand}.`);
 		}
 	},
 

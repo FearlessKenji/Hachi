@@ -20,6 +20,7 @@ module.exports = (sequelize, DataTypes) => {
 		indexes: [
 			{ fields: [`messageId`], name: `pendingStreamVodsMessageId`, unique: true },
 			{ fields: [`provider`, `channelId`], name: `pendingStreamVodsProviderChannel` },
+			{ fields: [`channelId`], name: `pendingStreamVodsChannelId` },
 		],
 	});
 };

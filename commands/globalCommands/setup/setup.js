@@ -22,14 +22,15 @@ const {
 	sendLatestPatchNotesToGuild,
 } = require(`../../../utils/announcements.js`);
 const { error: logError } = require(`../../../utils/writeLog.js`);
-const { requireManageServer } = require(`../../../utils/commandPermissions.js`);
+const { requireManageServer, sendEphemeralNotice } = require(`../../../utils/commandPermissions.js`);
+const { createPendingSessionStore } = require(`../../../utils/pendingSessions.js`);
 
 const SETUP_COLOR = 0xffb020;
 const textChannelTypes = [
 	ChannelType.GuildText,
 	ChannelType.GuildAnnouncement,
 ];
-const pendingSetupHubs = new Map();
+const pendingSetupHubs = createPendingSessionStore();
 
 function formatChannel(id) {
 	return id ? `<#${id}>` : `Not set`;
@@ -265,7 +266,7 @@ module.exports = {
 			});
 		} catch (err) {
 			logError(`Failed to open setup hub:`, err);
-			await interaction.reply({ content: `Failed to open setup hub.`, flags: MessageFlags.Ephemeral });
+			await sendEphemeralNotice(interaction, `Failed to open setup hub.`);
 		}
 	},
 

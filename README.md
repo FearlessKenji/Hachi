@@ -146,10 +146,11 @@ Bot tokens, API secrets, local config, logs, and databases are ignored by Git. D
 | --- | --- | --- |
 | Help | `/help` | Show a permission-aware command list. |
 | Help | `/help public:true` | Moderator-only public help flow with a category picker. |
-| Setup | `/setup` | Open the setup hub for stream, security, and raid configuration. |
+| Setup | `/setup` | Open the setup hub for updates, streams, birthdays, security, and raid configuration. |
 | Modmail | `/modmail setup` | Create the managed entry channel and configure ticket roles and storage. |
 | Modmail | `/modmail status` | Show Modmail channels, roles, numbering, and storage usage. |
 | Modmail | `/modmail stored` | List stored ticket transcripts. |
+| Modmail | `/modmail delete-stored` | Remove a stored ticket transcript. |
 | Streams | `/stream setup` | Configure Twitch/Kick notification channels and roles. |
 | Streams | `/stream add` | Add or edit a Twitch/Kick streamer entry. |
 | Streams | `/stream list` | List streamers configured for the server. |
@@ -187,6 +188,7 @@ Bot tokens, API secrets, local config, logs, and databases are ignored by Git. D
 | Reaction Roles | `Edit Reaction Roles` | Message context menu to edit an existing reaction-role panel. |
 | Reaction Roles | `Convert to Reaction Roles` | Message context menu to convert an existing message into a reaction-role panel. |
 | Link Management | `/links fix add/remove/enable/disable/status` | Configure automatic embed-friendly domain replacements. |
+| Link Management | `/links whitelist url/channel/user/role/list` | Exempt specific URLs, channels, users, or roles from automatic link fixing. |
 | Link Management | `/links block add/remove/enable/disable/status` | Manage AutoMod-backed blocked domains. |
 | Profiles | `/profile set` | Set a per-server profile avatar, banner, bio, or nickname. |
 | Profiles | `/profile clear` | Clear one or all per-server profile fields. |
@@ -224,12 +226,13 @@ Moderators and administrators can run `/help public:true`. Hachi first opens an 
 
 Use `/setup` to open the setup hub. The hub routes to:
 
+- Hachi Updates
 - Stream Notifications
+- Birthday Posts
 - Security Reporting
 - Raid Protection
-- Hachi Updates
 
-Buttons do not literally invoke slash commands in Discord, but they route to the same panels used by `/stream setup`, `/security setup`, and `/raid setup`.
+Buttons do not literally invoke slash commands in Discord, but they route to the same panels used by `/stream setup`, `/birthday setup`, `/security setup`, and `/raid setup`.
 
 ## Modmail
 
@@ -264,10 +267,12 @@ messages, 24 MiB of text, or the upload limits.
 ### Link Management
 
 Use `/links fix` to configure source-to-replacement domain mappings. Hachi keeps
-the original path, removes query strings and fragments, and posts up to five
+the original path, removes query strings and fragments, skips spoilered links, and posts up to five
 non-pinging links with fully visible destination URLs. When no mappings exist, `/links fix status` recommends
 Instagram (`instagram.com` → `www.kkinstagram.com`) and TikTok (`tiktok.com` →
-`kktiktok.com`) as starting points; they are not hardcoded.
+`kktiktok.com`) as starting points; they are not hardcoded. For Instagram-to-KKInstagram, Hachi rewrites posts, reels, stories, and share links while leaving bare profile URLs (`instagram.com/<username>`) untouched by default.
+
+Use `/links whitelist` (Manage Server) to exempt specific URLs/paths, channels, users, or roles from automatic link fixing—useful when streamers share their own promotional links or reels.
 
 Facebook is not configured by default. Facebook share links may expose the
 sharer's profile identity, so Hachi warns administrators who explicitly add a
@@ -370,7 +375,9 @@ Configurable options include:
 
 Message/app spam detection uses a short rolling buffer. Hachi does not permanently store every message; incident evidence is saved only after a configured threshold is triggered.
 
-Use `/raid drill` to send dry-run alert and report messages to the configured raid channels without assigning roles, timing users out, deleting messages, editing overwrites, pinging roles, or creating database incidents. Drill alerts use the same alert embed as a real raid alert and suppress role pings with `allowedMentions`.
+Use `/raid drill` to send dry-run alert and report messages to the configured raid channels without assigning roles, timing users out, deleting messages, editing overwrites, pinging roles, or creating database incidents. Drill alerts use the blue **Raid Drill Alert** dry-run embed and suppress role pings with `allowedMentions`.
+
+The quarantine role cannot hold elevated permissions (`Administrator`, `Manage Server`, `Manage Roles`, etc.). For compromised Administrator accounts, the Server Owner—or optional per-server break-glass responders configured only by the Server Owner under **Admin Policy** in `/raid setup`—can run `/raid quarantine` to strip removable roles below Hachi and apply quarantine. Automated spam triggers for elevated/staff members default to **Alert only** and can be changed only by the Server Owner.
 
 Use `/raid audit` to check whether Hachi can send alerts/reports, assign the quarantine role, time users out, delete spam, and whether quarantine overwrites appear reliable.
 

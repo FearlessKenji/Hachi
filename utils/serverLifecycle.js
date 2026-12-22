@@ -18,6 +18,7 @@ const {
 	LinkBlockRules,
 	LinkConfigs,
 	LinkFixRules,
+	LinkFixWhitelists,
 	ModmailConfigs,
 	ModmailTickets,
 	PendingStreamVods,
@@ -413,6 +414,7 @@ async function deleteGuildScopedRows(guildIds, cutoff) {
 			await RaidConfigs.destroy({ transaction, where: guildWhere });
 			await AnnouncementDeliveryProgress.destroy({ transaction, where: guildWhere });
 			await LinkBlockRules.destroy({ transaction, where: guildWhere });
+			await LinkFixWhitelists.destroy({ transaction, where: guildWhere });
 			await LinkFixRules.destroy({ transaction, where: guildWhere });
 			await LinkConfigs.destroy({ transaction, where: guildWhere });
 			await TwitchRoleLinks.destroy({ transaction, where: guildWhere });
@@ -534,12 +536,14 @@ async function reconcileServerRows(client, { now = new Date() } = {}) {
 	const rejoinedGuilds = hasLeftAt ?
 		guilds.filter(guild => existingByGuildId.get(guild.id)?.leftAt) :
 		[];
+	// Mark newly joined and rejoined guilds active BEFORE marking missing guilds
+	// left so birthday card ownership transfers can select active rejoined servers.
+	await createMissingServerRows(missingGuilds, hasLeftAt);
+	await clearRejoinedServers(rejoinedGuilds);
+
 	const markedLeftGuildIds = hasLeftAt ?
 		await markMissingServersLeft(guildIds, now) :
 		[];
-
-	await createMissingServerRows(missingGuilds, hasLeftAt);
-	await clearRejoinedServers(rejoinedGuilds);
 
 	if (!hasLeftAt) {
 		warn(`Server leftAt tracking is pending database migration; leave cleanup is disabled until servers.leftAt exists.`, {

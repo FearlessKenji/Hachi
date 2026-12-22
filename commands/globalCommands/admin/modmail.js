@@ -14,6 +14,7 @@ const {
 } = require(`discord.js`);
 const { ModmailTickets } = require(`../../../database/dbObjects.js`);
 const { requireManageServer } = require(`../../../utils/commandPermissions.js`);
+const { createPendingSessionStore } = require(`../../../utils/pendingSessions.js`);
 const { Op } = require(`sequelize`);
 const {
 	createTicket,
@@ -24,7 +25,7 @@ const {
 	ticketName,
 } = require(`../../../utils/modmail.js`);
 
-const pendingSetups = new Map();
+const pendingSetups = createPendingSessionStore();
 
 function formatRoles(roleIds) {
 	return roleIds.length ? roleIds.map(id => `<@&${id}>`).join(`, `) : `None`;
@@ -192,6 +193,7 @@ module.exports = {
 			{ command: `/modmail setup`, description: `create the managed Modmail entry channel and configure staff roles.` },
 			{ command: `/modmail status`, description: `show Modmail channels, roles, numbering, and storage usage.` },
 			{ command: `/modmail stored`, description: `list stored ticket transcripts.` },
+			{ command: `/modmail delete-stored`, description: `remove a stored ticket transcript.` },
 		],
 	},
 

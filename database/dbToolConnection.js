@@ -1,8 +1,9 @@
 // Promise-based database connection helper for HachiGen tooling.
+const { Buffer } = require(`node:buffer`);
 const path = require(`node:path`);
-const { createRequire } = require(`node:module`);
 const {
 	databaseFileStatus,
+	loadCipherDriver,
 	openSqlCipherDatabase,
 	readDatabaseKeyFromEnvFile,
 } = require(`./dbEncryption.js`);
@@ -10,99 +11,81 @@ const {
 // HachiGen's database viewer and maintenance tools need one small query API that
 // can read plaintext databases during conversion work and encrypted databases
 // afterward. Runtime code should use Sequelize/dbObjects instead.
-function createRootRequire(root = process.cwd()) {
-	return createRequire(path.join(path.resolve(root || `.`), `package.json`));
+function normalizeBindableValue(value) {
+	if (value === undefined) {
+		return null;
+	}
+
+	if (typeof value === `boolean`) {
+		return value ? 1 : 0;
+	}
+
+	if (value instanceof Date) {
+		return value.toISOString();
+	}
+
+	return value;
 }
 
-function loadSqlite3(root) {
-	// sqlite3 is installed in the selected Hachi root project.
-	return createRootRequire(root)(`sqlite3`).verbose();
-}
+function normalizeNamedParameters(params) {
+	if (!params || typeof params !== `object` || Array.isArray(params) || Buffer.isBuffer(params)) {
+		return params;
+	}
 
-function sqlite3Mode(sqlite3, readonly) {
-	return readonly ? sqlite3.OPEN_READONLY : sqlite3.OPEN_READWRITE;
-}
-
-// Plain database support exists for migration and diagnostics only. Normal
-// Hachi startup rejects plaintext databases in configCheck.
-function openPlainDatabase({ dbPath, readonly = false, root = process.cwd() } = {}) {
-	const sqlite3 = loadSqlite3(root);
-
-	return new Promise((resolve, reject) => {
-		const handle = new sqlite3.Database(dbPath, sqlite3Mode(sqlite3, readonly), error => {
-			if (error) {
-				reject(error);
-				return;
-			}
-
-			resolve({
-				encrypted: false,
-				handle,
-				kind: `sqlite3`,
-				status: databaseFileStatus(dbPath),
-				all(sql, params = []) {
-					return new Promise((queryResolve, queryReject) => {
-						handle.all(sql, params, (queryError, rows) => {
-							if (queryError) {
-								queryReject(queryError);
-								return;
-							}
-
-							queryResolve(rows || []);
-						});
-					});
-				},
-				get(sql, params = []) {
-					return new Promise((queryResolve, queryReject) => {
-						handle.get(sql, params, (queryError, row) => {
-							if (queryError) {
-								queryReject(queryError);
-								return;
-							}
-
-							queryResolve(row || null);
-						});
-					});
-				},
-				exec(sql) {
-					return new Promise((queryResolve, queryReject) => {
-						handle.exec(sql, queryError => {
-							if (queryError) {
-								queryReject(queryError);
-								return;
-							}
-
-							queryResolve();
-						});
-					});
-				},
-				close() {
-					return new Promise((closeResolve, closeReject) => {
-						handle.close(closeError => {
-							if (closeError) {
-								closeReject(closeError);
-								return;
-							}
-
-							closeResolve();
-						});
-					});
-				},
-			});
-		});
-	});
+	return Object.fromEntries(Object.entries(params).map(([key, value]) => [
+		key.replace(/^[$:@]/u, ``),
+		normalizeBindableValue(value),
+	]));
 }
 
 function bind(statement, method, params = []) {
-	if (params === null || params === undefined) {
+	const normalizedParams = normalizeNamedParameters(params);
+
+	if (normalizedParams === null || normalizedParams === undefined) {
 		return statement[method]();
 	}
 
-	if (Array.isArray(params)) {
-		return statement[method](...params);
+	if (Array.isArray(normalizedParams)) {
+		return statement[method](...normalizedParams.map(normalizeBindableValue));
 	}
 
-	return statement[method](params);
+	return statement[method](normalizedParams);
+}
+
+function wrapBetterSqliteHandle(handle, metadata) {
+	return {
+		...metadata,
+		handle,
+		async all(sql, params = []) {
+			return bind(handle.prepare(sql), `all`, params);
+		},
+		async get(sql, params = []) {
+			return bind(handle.prepare(sql), `get`, params) || null;
+		},
+		async exec(sql) {
+			handle.exec(sql);
+		},
+		async close() {
+			handle.close();
+		},
+	};
+}
+
+// Plain database support exists for migration and diagnostics only. Normal
+// Hachi startup rejects plaintext databases in configCheck. Using the bundled
+// better-sqlite3-multiple-ciphers driver avoids a duplicate sqlite3 addon.
+async function openPlainDatabase({ dbPath, readonly = false, root = process.cwd() } = {}) {
+	const Database = loadCipherDriver(path.resolve(root || `.`));
+	const handle = new Database(dbPath, {
+		fileMustExist: true,
+		readonly: Boolean(readonly),
+	});
+
+	return wrapBetterSqliteHandle(handle, {
+		encrypted: false,
+		kind: `better-sqlite3`,
+		status: databaseFileStatus(dbPath),
+	});
 }
 
 // Encrypted tool connections use the same .env key lookup as runtime, but expose
@@ -128,25 +111,12 @@ function openEncryptedDatabase({
 		root: resolvedRoot,
 	});
 
-	return {
+	return wrapBetterSqliteHandle(handle, {
 		encrypted: true,
-		handle,
 		keySource: keyInfo.source,
 		kind: `sqlcipher`,
 		status: databaseFileStatus(dbPath),
-		async all(sql, params = []) {
-			return bind(handle.prepare(sql), `all`, params);
-		},
-		async get(sql, params = []) {
-			return bind(handle.prepare(sql), `get`, params) || null;
-		},
-		async exec(sql) {
-			handle.exec(sql);
-		},
-		async close() {
-			handle.close();
-		},
-	};
+	});
 }
 
 // Choose the connection type from the file header. This lets HachiGen inspect a
