@@ -1,6 +1,9 @@
 // Focused regression tests for security hardening, admin containment, link-fixing
 // whitelists, database fingerprints, and reliability bounds.
 const { Buffer } = require(`node:buffer`);
+const fs = require(`node:fs`);
+const os = require(`node:os`);
+const path = require(`node:path`);
 const { PermissionFlagsBits, PermissionsBitField } = require(`discord.js`);
 const {
 	decryptSecretValue,
@@ -26,7 +29,12 @@ const {
 	validateQuarantineRole,
 } = require(`../utils/raidProtection.js`);
 const { getPanelRoleLimit } = require(`../utils/reactionRoles.js`);
-const { splitAnnouncementText } = require(`../utils/announcements.js`);
+const {
+	normalizePatchNoteVersionId,
+	selectPatchNotesForAnnouncement,
+	splitAnnouncementText,
+} = require(`../utils/announcements.js`);
+const { validateReleaseMetadata } = require(`./validateReleaseMetadata.js`);
 const { createPendingSessionStore } = require(`../utils/pendingSessions.js`);
 
 function assert(condition, message) {
@@ -237,6 +245,54 @@ async function runSecurityReliabilityTests(test) {
 		}
 		assert(store.size === 10 && !store.has(`k-0`) && store.has(`k-14`), `PendingSessionStore should evict oldest entries beyond maxEntries.`);
 		store.clear();
+	});
+
+	await test(`patch-note version targeting and internal-only release metadata validation work`, () => {
+		const releases = [
+			{ id: `v3.15.0`, heading: `v3.15.0 - 2026-12-22`, body: `Big release` },
+			{ id: `v3.14.1`, heading: `v3.14.1 - 2026-12-17`, body: `Patch` },
+		];
+		assert(normalizePatchNoteVersionId(`3.15.0`) === `v3.15.0`, `Should add leading v to bare semver.`);
+		assert(normalizePatchNoteVersionId(`hachi-v3.15.0`) === `v3.15.0`, `Should strip hachi- tag prefix.`);
+
+		assert(
+			selectPatchNotesForAnnouncement(releases, `v3.15.1`, { version: `3.15.0` }).map(note => note.id).join(`,`) === `v3.15.0`,
+			`Explicit version should select the requested release even when lastSentId differs.`,
+		);
+		assert(
+			selectPatchNotesForAnnouncement(releases, `v3.15.0`, { version: `v3.15.0` }).length === 0,
+			`Explicit version should skip when already delivered unless force is set.`,
+		);
+		assert(
+			selectPatchNotesForAnnouncement(releases, `v3.15.0`, { force: true, version: `v3.15.0` }).map(note => note.id).join(`,`) === `v3.15.0`,
+			`Explicit version with force should re-deliver.`,
+		);
+		assert(
+			selectPatchNotesForAnnouncement(releases, `v3.14.1`, { version: `v9.9.9` }).length === 0,
+			`Unknown explicit version should return no releases.`,
+		);
+
+		const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), `hachi-release-meta-`));
+		try {
+			fs.mkdirSync(path.join(tempRoot, `docs`), { recursive: true });
+			fs.writeFileSync(path.join(tempRoot, `package.json`), JSON.stringify({ version: `3.15.1` }));
+			fs.writeFileSync(path.join(tempRoot, `package-lock.json`), JSON.stringify({ version: `3.15.1`, packages: { '': { version: `3.15.1` } } }));
+			fs.writeFileSync(path.join(tempRoot, `CHANGELOG.md`), `## v3.15.1 - 2026-12-22\n\n- Refactor.\n`);
+			fs.writeFileSync(path.join(tempRoot, `docs`, `patch-notes.md`), `# v3.15.0 - 2026-12-22\n\n- Feature.\n`);
+
+			assert(validateReleaseMetadata(`hachi-v3.15.1`, tempRoot).version === `3.15.1`, `Internal-only release should pass when docs/patch-notes.md stays at prior user-facing version.`);
+
+			fs.writeFileSync(path.join(tempRoot, `docs`, `patch-notes.md`), `# Unreleased\n\n- Draft.\n\n# v3.15.0 - 2026-12-22\n`);
+			let rejectedUnreleased = false;
+			try {
+				validateReleaseMetadata(`hachi-v3.15.1`, tempRoot);
+			} catch {
+				rejectedUnreleased = true;
+			}
+			assert(rejectedUnreleased, `validateReleaseMetadata must reject unpromoted # Unreleased sections in docs/patch-notes.md.`);
+		} finally {
+			fs.rmSync(tempRoot, { force: true, recursive: true });
+		}
 	});
 }
 

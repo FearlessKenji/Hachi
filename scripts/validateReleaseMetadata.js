@@ -14,6 +14,25 @@ function hasVersionHeading(content, marker, version) {
 		line === `${marker} v${version}` || line.startsWith(`${marker} v${version} - `));
 }
 
+function parseSemverTuple(version) {
+	const match = String(version || ``).match(/^(\d+)\.(\d+)\.(\d+)/u);
+	return match ? match.slice(1).map(Number) : null;
+}
+
+function compareSemver(left, right) {
+	const a = parseSemverTuple(left);
+	const b = parseSemverTuple(right);
+	if (!a || !b) {
+		return 0;
+	}
+	for (let index = 0; index < 3; index += 1) {
+		if (a[index] !== b[index]) {
+			return a[index] - b[index];
+		}
+	}
+	return 0;
+}
+
 function validateReleaseMetadata(tag, root = path.resolve(__dirname, `..`)) {
 	const packageJson = readJson(root, `package.json`);
 	const lock = readJson(root, `package-lock.json`);
@@ -35,8 +54,20 @@ function validateReleaseMetadata(tag, root = path.resolve(__dirname, `..`)) {
 	if (!hasVersionHeading(changelog, `##`, version)) {
 		throw new Error(`CHANGELOG.md is missing a v${version} release section.`);
 	}
-	if (!hasVersionHeading(patchNotes, `#`, version)) {
-		throw new Error(`docs/patch-notes.md is missing a v${version} release section.`);
+
+	// Internal-only releases (refactors, tests, tooling) intentionally omit a
+	// user-facing section in docs/patch-notes.md so /announce does not broadcast
+	// empty maintenance notes. Still block unpromoted "# Unreleased" sections or
+	// patch notes claiming a version newer than package.json.
+	if (/^#\s+Unreleased(?:\s|$)/imu.test(patchNotes)) {
+		throw new Error(`docs/patch-notes.md still contains an Unreleased section; promote it to v${version} or remove it before release.`);
+	}
+	const latestPatchMatch = patchNotes.match(/^#\s+v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)(?:\s|$)/mu);
+	if (!latestPatchMatch) {
+		throw new Error(`docs/patch-notes.md does not contain any release section.`);
+	}
+	if (compareSemver(latestPatchMatch[1], version) > 0) {
+		throw new Error(`docs/patch-notes.md latest release v${latestPatchMatch[1]} is newer than package.json version ${version}.`);
 	}
 
 	return { tag: expectedTag, version };

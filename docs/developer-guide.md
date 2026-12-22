@@ -343,9 +343,11 @@ Common helpers:
 - `serverLifecycle.js` reconciles database server rows with Discord guilds.
 - `reactionRoles.js` contains role/emoji helper logic.
 - `rulesVerification.js` handles rules reaction verification behavior.
-- `raidProtection.js` implements raid detection, quarantine, alerts, and
-  incident evidence/report helpers.
-- `birthdays.js` handles birthday storage and due-date checks.
+- `raidProtection.js` is the public facade for the raid-protection modules under
+  `utils/raid/` (`config.js`, `audit.js`, `evidence.js`, `incidents.js`, and
+  `drill.js`).
+- `birthdays.js` is the public facade for the birthday modules under
+  `utils/birthdays/` (`parsing.js`, `cards.js`, `boards.js`, and `lifecycle.js`).
 - `autocompletes.js`, `timezones.js`, `colors.js`, and `dateToString.js` are
   small formatting/validation helpers shared by commands.
 
