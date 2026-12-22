@@ -2,6 +2,20 @@
 
 Notable changes to Hachi are documented here.
 
+## v3.15.1 - 2026-12-22
+
+### Added
+
+- Added an optional `version` option (with autocomplete) to `/announce patch-notes` so bot owners can broadcast a specific release from `docs/patch-notes.md` while preserving newer high-water marks when re-announcing older versions.
+
+### Changed
+
+- Updated the project version to `3.15.1`.
+- Allowed internal-only releases in `scripts/validateReleaseMetadata.js` without requiring dummy entries in `docs/patch-notes.md` (while still blocking leftover `# Unreleased` sections or newer patch-note headings).
+- Split `utils/raidProtection.js` into focused domain modules under `utils/raid/` (`config.js`, `audit.js`, `evidence.js`, `incidents.js`, `drill.js`) behind the existing `utils/raidProtection.js` facade.
+- Split `utils/birthdays.js` into focused domain modules under `utils/birthdays/` (`parsing.js`, `cards.js`, `boards.js`, `lifecycle.js`) behind the existing `utils/birthdays.js` facade.
+- Split `scripts/smokeTest.js` into domain test suites under `scripts/smoke/` (`harness.js`, `commandsAndProjectTests.js`, `databaseAndRuntimeTests.js`, `pureHelperTests.js`, `streamingTests.js`, `lifecycleAndModmailTests.js`) with a thin runner in `scripts/smokeTest.js`.
+
 ## v3.15.0 - 2026-12-22
 
 ### Added

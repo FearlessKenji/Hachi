@@ -10,7 +10,11 @@ const {
 	SlashCommandBuilder,
 } = require(`discord.js`);
 const config = require(`../../../config/config.json`);
-const { broadcastLatestPatchNotes } = require(`../../../utils/announcements.js`);
+const {
+	broadcastLatestPatchNotes,
+	listPatchNoteReleases,
+	normalizePatchNoteVersionId,
+} = require(`../../../utils/announcements.js`);
 const { requireManageServer } = require(`../../../utils/commandPermissions.js`);
 const { isConfiguredOwner } = require(`../../../utils/configValues.js`);
 const { isUnknownInteractionError } = require(`../../../utils/interactionErrors.js`);
@@ -100,11 +104,42 @@ module.exports = {
 					option
 						.setName(`force`)
 						.setDescription(`Send again even if this patch-note ID was already delivered.`),
+				)
+				.addStringOption(option =>
+					option
+						.setName(`version`)
+						.setDescription(`Specific patch-note version to announce (for example v3.15.0).`)
+						.setAutocomplete(true)
+						.setMaxLength(40),
 				),
 		),
 
 	help: {
 		hidden: true,
+	},
+
+	async autocomplete(interaction) {
+		if (!isConfiguredOwner(config, interaction.user.id)) {
+			await interaction.respond([]);
+			return;
+		}
+
+		const focused = interaction.options.getFocused(true);
+		if (focused.name !== `version`) {
+			await interaction.respond([]);
+			return;
+		}
+
+		const query = String(focused.value || ``).trim().toLowerCase();
+		const choices = listPatchNoteReleases()
+			.filter(release => !query || release.id.toLowerCase().includes(query) || release.heading.toLowerCase().includes(query))
+			.slice(0, 25)
+			.map(release => ({
+				name: release.heading.slice(0, 100),
+				value: release.id,
+			}));
+
+		await interaction.respond(choices);
 	},
 
 	async execute(interaction) {
@@ -128,11 +163,13 @@ module.exports = {
 		let resultMessages;
 		try {
 			const force = interaction.options.getBoolean(`force`) || false;
-			const results = await broadcastLatestPatchNotes(interaction.client, { force });
+			const version = normalizePatchNoteVersionId(interaction.options.getString(`version`));
+			const results = await broadcastLatestPatchNotes(interaction.client, { force, version });
 
 			info(`Manual patch-note broadcast requested by ${interaction.user.username}.`, {
 				meta: {
 					force,
+					version,
 					results: results.map(result => ({
 						guildId: result.guildId,
 						guildName: result.guildName,

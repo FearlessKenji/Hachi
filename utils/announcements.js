@@ -102,16 +102,40 @@ function parsePatchNoteReleases(documentText) {
 	});
 }
 
+function normalizePatchNoteVersionId(value) {
+	const trimmed = String(value || ``).trim().replace(/^hachi-/iu, ``);
+	if (!trimmed) {
+		return null;
+	}
+	return trimmed.startsWith(`v`) || trimmed.startsWith(`V`) ? `v${trimmed.slice(1)}` : `v${trimmed}`;
+}
+
+function listPatchNoteReleases() {
+	return parsePatchNoteReleases(readPatchNotesDocument());
+}
+
 function getLatestPatchNotes() {
 	return parseLatestPatchNotes(readPatchNotesDocument());
 }
 
-function selectPatchNotesForAnnouncement(releases, lastSentId, { force = false } = {}) {
+function selectPatchNotesForAnnouncement(releases, lastSentId, { force = false, version = null } = {}) {
 	const normalizedReleases = Array.isArray(releases) ? releases.filter(note => note?.id) : [];
 	const latest = normalizedReleases[0];
 
 	if (!latest) {
 		return [];
+	}
+
+	const requestedVersionId = normalizePatchNoteVersionId(version);
+	if (requestedVersionId) {
+		const requested = normalizedReleases.find(note => note.id === requestedVersionId);
+		if (!requested) {
+			return [];
+		}
+		if (!force && lastSentId === requested.id) {
+			return [];
+		}
+		return [requested];
 	}
 
 	if (force || !lastSentId) {
@@ -508,13 +532,41 @@ async function completeDeliveredRelease(guildId, releaseId, channelId) {
 	});
 }
 
-async function sendLatestPatchNotesToGuildUnlocked(client, guildId, { force = false, patchNoteReleases } = {}) {
+function resolvePostDeliveryLastId(availableReleases, previousLastId, deliveredReleaseId, targetedVersion) {
+	if (!targetedVersion || !previousLastId || previousLastId === deliveredReleaseId) {
+		return deliveredReleaseId;
+	}
+	const previousIndex = availableReleases.findIndex(note => note.id === previousLastId);
+	const deliveredIndex = availableReleases.findIndex(note => note.id === deliveredReleaseId);
+	// When manually re-announcing an older version to a server that already
+	// received a newer listed release, keep the newer high-water mark so the next
+	// normal broadcast does not re-send intermediate releases.
+	if (previousIndex !== -1 && deliveredIndex !== -1 && previousIndex < deliveredIndex) {
+		return previousLastId;
+	}
+	return deliveredReleaseId;
+}
+
+async function sendLatestPatchNotesToGuildUnlocked(client, guildId, { force = false, patchNoteReleases, version = null } = {}) {
 	const guild = await fetchGuild(client, guildId);
 	const guildName = guild?.name || `Unknown Server`;
 	const settings = await getAnnouncementSettings(guildId);
 	const availableReleases = patchNoteReleases ?? parsePatchNoteReleases(readPatchNotesDocument());
-	const notes = selectPatchNotesForAnnouncement(availableReleases, settings.hachiAnnouncementLastId, { force });
-	const latestNote = availableReleases[0] || null;
+	const requestedVersionId = normalizePatchNoteVersionId(version);
+	const targetedNote = requestedVersionId ? availableReleases.find(note => note.id === requestedVersionId) || null : null;
+	if (requestedVersionId && !targetedNote) {
+		return {
+			guildId,
+			guildName,
+			ok: false,
+			sent: 0,
+			skipped: true,
+			message: `Patch notes for version ${requestedVersionId} were not found.`,
+		};
+	}
+
+	const notes = selectPatchNotesForAnnouncement(availableReleases, settings.hachiAnnouncementLastId, { force, version: requestedVersionId });
+	const latestNote = targetedNote || availableReleases[0] || null;
 	const progressRow = await AnnouncementDeliveryProgress.findByPk(guildId);
 	const savedProgress = parseDeliveryProgress(progressRow);
 
@@ -533,7 +585,10 @@ async function sendLatestPatchNotesToGuildUnlocked(client, guildId, { force = fa
 	}
 	const progress = shouldClearProgress ? null : savedProgress;
 	if (!notes.length && !progress) {
-		return { guildId, guildName, ok: true, patchNoteId: latestNote.id, sent: 0, skipped: true, message: `Latest patch notes were already sent.` };
+		const alreadySentMessage = requestedVersionId ?
+			`Patch notes for ${requestedVersionId} were already sent.` :
+			`Latest patch notes were already sent.`;
+		return { guildId, guildName, ok: true, patchNoteId: latestNote.id, sent: 0, skipped: true, message: alreadySentMessage };
 	}
 
 	if (!guild) {
@@ -583,8 +638,14 @@ async function sendLatestPatchNotesToGuildUnlocked(client, guildId, { force = fa
 				releaseProgress.nextChunkIndex = chunkIndex + 1;
 				await saveDeliveryProgress(guildId, releaseProgress);
 			}
-			await completeDeliveredRelease(guildId, note.id, releaseProgress.channelId);
-			latestSentId = note.id;
+			const nextLastId = resolvePostDeliveryLastId(
+				availableReleases,
+				latestSentId,
+				note.id,
+				Boolean(requestedVersionId),
+			);
+			await completeDeliveredRelease(guildId, nextLastId, releaseProgress.channelId);
+			latestSentId = nextLastId;
 			releaseCount += 1;
 		}
 	} catch (err) {
@@ -639,7 +700,13 @@ function sendLatestPatchNotesToGuild(client, guildId, options = {}) {
 	return serializeGuildAnnouncement(guildId, () => sendLatestPatchNotesToGuildUnlocked(client, guildId, options));
 }
 
-async function broadcastLatestPatchNotes(client, { force = false } = {}) {
+async function broadcastLatestPatchNotes(client, { force = false, version = null } = {}) {
+	const patchNoteReleases = parsePatchNoteReleases(readPatchNotesDocument());
+	const requestedVersionId = normalizePatchNoteVersionId(version);
+	if (requestedVersionId && !patchNoteReleases.some(note => note.id === requestedVersionId)) {
+		throw new Error(`Patch notes for version ${requestedVersionId} were not found in docs/patch-notes.md.`);
+	}
+
 	const servers = await Servers.findAll({
 		attributes: [`guildId`],
 		raw: true,
@@ -649,13 +716,14 @@ async function broadcastLatestPatchNotes(client, { force = false } = {}) {
 		},
 	});
 	const results = [];
-	// Use one document snapshot for the whole broadcast so every server sees the
-	// same release, even if the patch-note file changes while messages are sent.
-	const patchNoteReleases = servers.length ? parsePatchNoteReleases(readPatchNotesDocument()) : [];
 
 	for (const server of servers) {
 		try {
-			results.push(await sendLatestPatchNotesToGuild(client, server.guildId, { force, patchNoteReleases }));
+			results.push(await sendLatestPatchNotesToGuild(client, server.guildId, {
+				force,
+				patchNoteReleases,
+				version: requestedVersionId,
+			}));
 		} catch (err) {
 			error(`Failed to send Hachi patch notes for guild ${server.guildId}:`, err);
 			const guild = client.guilds.cache.get(server.guildId);
@@ -685,7 +753,9 @@ module.exports = {
 	getAnnouncementSettings,
 	getLatestPatchNotes,
 	getPatchNotesForAnnouncement,
+	listPatchNoteReleases,
 	normalizeAnnouncementId,
+	normalizePatchNoteVersionId,
 	parseLatestPatchNotes,
 	parsePatchNoteReleases,
 	saveAnnouncementChannel,
