@@ -6,6 +6,7 @@ const { info, warn } = require(`../utils/writeLog.js`);
 
 const PROVIDERS = new Set([`twitch`, `kick`]);
 const IDENTITY_OPERATION_TIMEOUT_MS = 20_000;
+const MAX_MISMATCH_WARNINGS = 200;
 const mismatchedIdentityWarnings = new Map();
 let identityOperationTail = Promise.resolve();
 
@@ -19,15 +20,18 @@ function withTimeout(promise, timeoutMs) {
 			reject(error);
 		}, timeoutMs);
 	});
+	// Attach a no-op rejection handler on the raced promise so late rejections
+	// after a timeout cannot become unhandledRejection crashes.
+	promise.catch(() => null);
 	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 function serializeIdentityOperation(operation, { timeoutMs = IDENTITY_OPERATION_TIMEOUT_MS } = {}) {
-	// Twitch and Kick polls can overlap. SQLite permits one writer, so keep
-	// identity changes in one queue across both providers. Advancing the tail
-	// after the timeout keeps one stuck database operation from blocking both
-	// provider polls indefinitely; the late operation remains best-effort.
-	const result = withTimeout(identityOperationTail.then(operation), Math.max(1, timeoutMs));
+	// Twitch and Kick polls can overlap. Start each operation's timeout only when
+	// it begins executing rather than when queued so large batches do not share
+	// one deadline, while still advancing the tail if one SQLite write hangs.
+	const effectiveTimeout = Math.max(1, timeoutMs);
+	const result = identityOperationTail.then(() => withTimeout(Promise.resolve().then(operation), effectiveTimeout));
 	identityOperationTail = result.catch(() => null);
 	return result;
 }
@@ -77,7 +81,11 @@ async function recordStreamName(channel, provider, providerUserId, currentName, 
 		if (identity.providerUserId !== userId) {
 			if (mismatchedIdentityWarnings.get(warningKey) !== userId) {
 				warn(`Ignored ${provider} identity change for saved channel ${channel.channelName}: ${identity.providerUserId} -> ${userId}.`);
+				mismatchedIdentityWarnings.delete(warningKey);
 				mismatchedIdentityWarnings.set(warningKey, userId);
+				if (mismatchedIdentityWarnings.size > MAX_MISMATCH_WARNINGS) {
+					mismatchedIdentityWarnings.delete(mismatchedIdentityWarnings.keys().next().value);
+				}
 			}
 			return identity;
 		}

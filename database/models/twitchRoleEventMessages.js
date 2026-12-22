@@ -1,7 +1,7 @@
-// Twitch role verification panel message record.
+// Deduplication ledger for processed Twitch EventSub VIP notifications.
 //
-// Public verification buttons reference this row so interaction handlers know
-// which server configuration they belong to.
+// Stores recently received EventSub message IDs so duplicate deliveries do not
+// re-apply the same role change. Old entries are pruned periodically.
 module.exports = (sequelize, DataTypes) => {
 	return sequelize.define(`twitchRoleEventMessages`, {
 		messageId: {
@@ -26,5 +26,11 @@ module.exports = (sequelize, DataTypes) => {
 		},
 	}, {
 		timestamps: false,
+		indexes: [
+			{
+				fields: [`receivedAt`],
+				name: `twitchRoleEventMessagesReceivedAt`,
+			},
+		],
 	});
 };

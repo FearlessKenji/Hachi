@@ -1,10 +1,51 @@
 // sqlite3-compatible adapter backed by better-sqlite3-multiple-ciphers.
 const { Buffer } = require(`node:buffer`);
+const fs = require(`node:fs`);
 const { setImmediate } = require(`node:timers`);
 const {
+	loadCipherDriver,
 	openSqlCipherDatabase,
 	readDatabaseKeyFromEnv,
 } = require(`./dbEncryption.js`);
+
+// Keep busy_timeout short on synchronous better-sqlite3 handles so a locked
+// write transaction yields back to Sequelize's async retry backoff instead of
+// freezing the Node.js event loop for 5 seconds and self-deadlocking.
+const RUNTIME_BUSY_TIMEOUT_MS = 50;
+let cachedRuntimeKey = null;
+
+function readCachedDatabaseKey() {
+	const directKey = String(process.env.HACHI_DB_KEY || ``).trim();
+	if (directKey) {
+		return directKey;
+	}
+
+	const keyFileEnv = String(process.env.HACHI_DB_KEY_FILE || ``).trim();
+	const cwd = process.cwd();
+	if (cachedRuntimeKey && cachedRuntimeKey.cwd === cwd && cachedRuntimeKey.keyFileEnv === keyFileEnv) {
+		try {
+			const stats = fs.statSync(cachedRuntimeKey.keyFilePath);
+			if (stats.mtimeMs === cachedRuntimeKey.mtimeMs) {
+				return cachedRuntimeKey.key;
+			}
+		} catch {
+			cachedRuntimeKey = null;
+		}
+	}
+
+	const keyInfo = readDatabaseKeyFromEnv(process.env, cwd);
+	if (keyInfo.source === `file` && keyInfo.keyFilePath) {
+		const stats = fs.statSync(keyInfo.keyFilePath);
+		cachedRuntimeKey = {
+			cwd,
+			key: keyInfo.key,
+			keyFileEnv,
+			keyFilePath: keyInfo.keyFilePath,
+			mtimeMs: stats.mtimeMs,
+		};
+	}
+	return keyInfo.key;
+}
 
 // Sequelize's sqlite dialect expects the callback-oriented sqlite3 package API.
 // The SQLCipher driver used by Hachi is better-sqlite3-compatible instead. This
@@ -60,6 +101,10 @@ function normalizeNamedParameters(params) {
 }
 
 function normalizeBindableValue(value) {
+	if (value === undefined) {
+		return null;
+	}
+
 	if (typeof value === `boolean`) {
 		return value ? 1 : 0;
 	}
@@ -103,162 +148,219 @@ class Statement {
 	}
 }
 
-class SqlcipherDatabase {
-	constructor(filename, mode = OPEN_READWRITE | OPEN_CREATE, callback = null) {
-		let openMode = mode;
-		let openCallback = callback;
+function openPlainBetterSqliteDatabase({
+	dbPath,
+	fileMustExist = false,
+	readonly = false,
+	root = process.cwd(),
+	timeout = RUNTIME_BUSY_TIMEOUT_MS,
+	wal = false,
+} = {}) {
+	const Database = loadCipherDriver(root);
+	const db = new Database(dbPath, {
+		fileMustExist: Boolean(fileMustExist),
+		readonly: Boolean(readonly),
+		timeout: Math.max(0, Number(timeout) || 0),
+	});
 
-		if (typeof mode === `function`) {
-			openCallback = mode;
-			openMode = OPEN_READWRITE | OPEN_CREATE;
-		}
-
-		this.filename = filename;
-		this.open = false;
-
-		try {
-			// The adapter reads the database key from process.env because Sequelize
-			// constructs dialect modules without passing custom Hachi options.
-			const keyInfo = readDatabaseKeyFromEnv(process.env, process.cwd());
-
-			if (!String(keyInfo.key || ``).trim()) {
-				throw new Error(`No HACHI_DB_KEY or readable HACHI_DB_KEY_FILE is configured for encrypted database runtime.`);
-			}
-
-			this.handle = openSqlCipherDatabase({
-				dbPath: filename,
-				fileMustExist: filename === `:memory:` ? false : (openMode & OPEN_CREATE) === 0,
-				key: keyInfo.key,
-				readonly: Boolean(openMode & OPEN_READONLY),
-				root: process.cwd(),
-			});
-			this.open = true;
-			defer(openCallback, this, null);
-		} catch (error) {
-			this.openError = error;
-			defer(openCallback, this, error);
-		}
+	if (wal && !readonly && dbPath !== `:memory:`) {
+		db.pragma(`journal_mode = WAL`);
+		db.pragma(`synchronous = NORMAL`);
 	}
 
-	assertOpen() {
-		if (this.openError) {
-			throw this.openError;
-		}
-
-		if (!this.handle || !this.open) {
-			throw new Error(`Database is closed.`);
-		}
-	}
-
-	serialize(callback) {
-		if (typeof callback === `function`) {
-			callback();
-		}
-
-		return this;
-	}
-
-	parallelize(callback) {
-		if (typeof callback === `function`) {
-			callback();
-		}
-
-		return this;
-	}
-
-	run(sql, params, callback) {
-		const args = normalizeMethodArgs(params, callback);
-		let statementResult = new Statement();
-
-		try {
-			this.assertOpen();
-			const info = bindStatement(this.handle.prepare(sql), `run`, args.params);
-			statementResult = new Statement(info);
-			defer(args.callback, statementResult, null);
-		} catch (error) {
-			defer(args.callback, statementResult, error);
-		}
-
-		return this;
-	}
-
-	all(sql, params, callback) {
-		const args = normalizeMethodArgs(params, callback);
-
-		try {
-			this.assertOpen();
-			const statement = this.handle.prepare(sql);
-			const rows = statement.reader ? bindStatement(statement, `all`, args.params) : [];
-
-			if (!statement.reader) {
-				bindStatement(statement, `run`, args.params);
-			}
-
-			defer(args.callback, this, null, rows || []);
-		} catch (error) {
-			defer(args.callback, this, error);
-		}
-
-		return this;
-	}
-
-	get(sql, params, callback) {
-		const args = normalizeMethodArgs(params, callback);
-
-		try {
-			this.assertOpen();
-			const statement = this.handle.prepare(sql);
-			const row = statement.reader ? bindStatement(statement, `get`, args.params) : undefined;
-
-			if (!statement.reader) {
-				bindStatement(statement, `run`, args.params);
-			}
-
-			defer(args.callback, this, null, row || undefined);
-		} catch (error) {
-			defer(args.callback, this, error);
-		}
-
-		return this;
-	}
-
-	exec(sql, callback) {
-		try {
-			this.assertOpen();
-			this.handle.exec(sql);
-			defer(callback, this, null);
-		} catch (error) {
-			defer(callback, this, error);
-		}
-
-		return this;
-	}
-
-	close(callback) {
-		try {
-			if (this.handle && this.open) {
-				this.handle.close();
-			}
-
-			this.open = false;
-			defer(callback, this, null);
-		} catch (error) {
-			defer(callback, this, error);
-		}
-
-		return this;
-	}
+	return db;
 }
 
+function createDatabaseClass({ encrypted = true } = {}) {
+	return class SqlcipherDatabase {
+		constructor(filename, mode = OPEN_READWRITE | OPEN_CREATE, callback = null) {
+			let openMode = mode;
+			let openCallback = callback;
+
+			if (typeof mode === `function`) {
+				openCallback = mode;
+				openMode = OPEN_READWRITE | OPEN_CREATE;
+			}
+
+			this.filename = filename;
+			this.open = false;
+
+			try {
+				const isMemory = filename === `:memory:`;
+				const readonly = Boolean(openMode & OPEN_READONLY);
+				const fileMustExist = isMemory ? false : (openMode & OPEN_CREATE) === 0;
+				const wal = !isMemory && !readonly;
+
+				if (!encrypted || isMemory) {
+					this.handle = openPlainBetterSqliteDatabase({
+						dbPath: filename,
+						fileMustExist,
+						readonly,
+						root: process.cwd(),
+						timeout: RUNTIME_BUSY_TIMEOUT_MS,
+						wal,
+					});
+				} else {
+					// The adapter reads the database key from process.env because Sequelize
+					// constructs dialect modules without passing custom Hachi options.
+					const key = readCachedDatabaseKey();
+
+					if (!String(key || ``).trim()) {
+						throw new Error(`No HACHI_DB_KEY or readable HACHI_DB_KEY_FILE is configured for encrypted database runtime.`);
+					}
+
+					this.handle = openSqlCipherDatabase({
+						dbPath: filename,
+						fileMustExist,
+						key,
+						readonly,
+						root: process.cwd(),
+						timeout: RUNTIME_BUSY_TIMEOUT_MS,
+						wal,
+					});
+				}
+				this.open = true;
+				defer(openCallback, this, null);
+			} catch (error) {
+				this.openError = error;
+				defer(openCallback, this, error);
+			}
+		}
+
+		assertOpen() {
+			if (this.openError) {
+				throw this.openError;
+			}
+
+			if (!this.handle || !this.open) {
+				throw new Error(`Database is closed.`);
+			}
+		}
+
+		serialize(callback) {
+			if (typeof callback === `function`) {
+				callback();
+			}
+
+			return this;
+		}
+
+		parallelize(callback) {
+			if (typeof callback === `function`) {
+				callback();
+			}
+
+			return this;
+		}
+
+		run(sql, params, callback) {
+			const args = normalizeMethodArgs(params, callback);
+			let statementResult = new Statement();
+
+			try {
+				this.assertOpen();
+				const info = bindStatement(this.handle.prepare(sql), `run`, args.params);
+				statementResult = new Statement(info);
+				defer(args.callback, statementResult, null);
+			} catch (error) {
+				defer(args.callback, statementResult, error);
+			}
+
+			return this;
+		}
+
+		all(sql, params, callback) {
+			const args = normalizeMethodArgs(params, callback);
+
+			try {
+				this.assertOpen();
+				const statement = this.handle.prepare(sql);
+				const rows = statement.reader ? bindStatement(statement, `all`, args.params) : [];
+
+				if (!statement.reader) {
+					bindStatement(statement, `run`, args.params);
+				}
+
+				defer(args.callback, this, null, rows || []);
+			} catch (error) {
+				defer(args.callback, this, error);
+			}
+
+			return this;
+		}
+
+		get(sql, params, callback) {
+			const args = normalizeMethodArgs(params, callback);
+
+			try {
+				this.assertOpen();
+				const statement = this.handle.prepare(sql);
+				const row = statement.reader ? bindStatement(statement, `get`, args.params) : undefined;
+
+				if (!statement.reader) {
+					bindStatement(statement, `run`, args.params);
+				}
+
+				defer(args.callback, this, null, row || undefined);
+			} catch (error) {
+				defer(args.callback, this, error);
+			}
+
+			return this;
+		}
+
+		exec(sql, callback) {
+			try {
+				this.assertOpen();
+				this.handle.exec(sql);
+				defer(callback, this, null);
+			} catch (error) {
+				defer(callback, this, error);
+			}
+
+			return this;
+		}
+
+		close(callback) {
+			try {
+				if (this.handle && this.open) {
+					this.handle.close();
+				}
+
+				this.open = false;
+				defer(callback, this, null);
+			} catch (error) {
+				defer(callback, this, error);
+			}
+
+			return this;
+		}
+	};
+}
+
+function createBetterSqliteSequelizeModule({ encrypted = true } = {}) {
+	const dialectModule = {
+		Database: createDatabaseClass({ encrypted }),
+		OPEN_CREATE,
+		OPEN_FULLMUTEX,
+		OPEN_PRIVATECACHE,
+		OPEN_READONLY,
+		OPEN_READWRITE,
+		OPEN_SHAREDCACHE,
+		OPEN_URI,
+		verbose() {
+			return dialectModule;
+		},
+	};
+
+	return dialectModule;
+}
+
+const defaultEncryptedModule = createBetterSqliteSequelizeModule({ encrypted: true });
+
 module.exports = {
-	Database: SqlcipherDatabase,
-	OPEN_CREATE,
-	OPEN_FULLMUTEX,
-	OPEN_PRIVATECACHE,
-	OPEN_READONLY,
-	OPEN_READWRITE,
-	OPEN_SHAREDCACHE,
-	OPEN_URI,
+	...defaultEncryptedModule,
+	createBetterSqliteSequelizeModule,
 	verbose() {
 		return module.exports;
 	},

@@ -18,14 +18,15 @@ const {
 } = require(`discord.js`);
 const { CommandMonitorWhitelists, Servers } = require(`../../../database/dbObjects.js`);
 const { error: logError } = require(`../../../utils/writeLog.js`);
-const { requireManageServer } = require(`../../../utils/commandPermissions.js`);
+const { requireManageServer, sendEphemeralNotice } = require(`../../../utils/commandPermissions.js`);
+const { createPendingSessionStore } = require(`../../../utils/pendingSessions.js`);
 
 const SECURITY_COLOR = 0xffb020;
 const textChannelTypes = [
 	ChannelType.GuildText,
 	ChannelType.GuildAnnouncement,
 ];
-const pendingSecuritySetups = new Map();
+const pendingSecuritySetups = createPendingSessionStore();
 const WHITELIST_TYPES = {
 	APPLICATION: `application`,
 	CHANNEL: `channel`,
@@ -520,7 +521,7 @@ module.exports = {
 			}
 		} catch (err) {
 			logError(`Failed to execute security command:`, err);
-			await interaction.reply({ content: `Failed to execute security command.`, flags: MessageFlags.Ephemeral });
+			await sendEphemeralNotice(interaction, `Failed to execute security command.`);
 		}
 	},
 

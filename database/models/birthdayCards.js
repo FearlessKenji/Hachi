@@ -61,6 +61,10 @@ module.exports = (sequelize, DataTypes) => {
 				fields: [`deliveryGuildId`, `year`],
 				name: `birthdayCardsDeliveryGuildYear`,
 			},
+			{
+				fields: [`guildId`],
+				name: `birthdayCardsGuildId`,
+			},
 		],
 	});
 };

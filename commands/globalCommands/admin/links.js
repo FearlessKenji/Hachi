@@ -1,4 +1,4 @@
-// /links manages per-guild link rewriting and Discord AutoMod domain blocking.
+// /links manages per-guild link rewriting, link-fixing whitelists, and Discord AutoMod domain blocking.
 const {
 	EmbedBuilder,
 	InteractionContextType,
@@ -6,7 +6,7 @@ const {
 	PermissionFlagsBits,
 	SlashCommandBuilder,
 } = require(`discord.js`);
-const { LinkBlockRules, LinkConfigs, LinkFixRules } = require(`../../../database/dbObjects.js`);
+const { LinkBlockRules, LinkConfigs, LinkFixRules, LinkFixWhitelists, Servers } = require(`../../../database/dbObjects.js`);
 const {
 	expandAffiliateDomains,
 	MAX_BLOCKED_DOMAIN_LENGTH,
@@ -14,12 +14,22 @@ const {
 	reconcileBlockDomains,
 	syncBlockRule,
 } = require(`../../../utils/linkBlocking.js`);
-const { normalizeDomain, RECOMMENDED_FIX_RULES } = require(`../../../utils/socialLinks.js`);
-const { requireManageServer } = require(`../../../utils/commandPermissions.js`);
+const { normalizeDomain, normalizeWhitelistUrl, RECOMMENDED_FIX_RULES } = require(`../../../utils/socialLinks.js`);
+const { requireManageServer, sendEphemeralNotice } = require(`../../../utils/commandPermissions.js`);
 
 const COLOR = 0xffb020;
+const EMBED_DESCRIPTION_LIMIT = 4096;
+
+function clampEmbedDescription(text) {
+	if (text.length <= EMBED_DESCRIPTION_LIMIT) {
+		return text;
+	}
+	const suffix = `\n…(truncated)`;
+	return `${text.slice(0, EMBED_DESCRIPTION_LIMIT - suffix.length).trimEnd()}${suffix}`;
+}
 
 async function configFor(guildId) {
+	await Servers.upsert({ guildId });
 	const [config] = await LinkConfigs.findOrCreate({ where: { guildId } });
 	return config;
 }
@@ -28,7 +38,19 @@ function domainOption(option, name, description, maxLength = MAX_BLOCKED_DOMAIN_
 	return option.setName(name).setDescription(description).setRequired(true).setMaxLength(maxLength);
 }
 
+function addActionOption(option) {
+	return option
+		.setName(`action`)
+		.setDescription(`Add or remove this whitelist entry.`)
+		.setRequired(true)
+		.addChoices(
+			{ name: `Add`, value: `add` },
+			{ name: `Remove`, value: `remove` },
+		);
+}
+
 async function setEnabled(interaction, feature, enabled) {
+	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 	const config = await configFor(interaction.guild.id);
 	if (feature === `block`) {
 		const domains = await reconcileBlockDomains(interaction.guild.id);
@@ -39,7 +61,7 @@ async function setEnabled(interaction, feature, enabled) {
 	} else {
 		await config.update({ fixingEnabled: enabled });
 	}
-	await interaction.reply({ content: `Link ${feature === `fix` ? `fixing` : `blocking`} is now **${enabled ? `enabled` : `disabled`}**.`, flags: MessageFlags.Ephemeral });
+	await interaction.editReply({ content: `Link ${feature === `fix` ? `fixing` : `blocking`} is now **${enabled ? `enabled` : `disabled`}**.` });
 }
 
 async function reconcileAfterFixChange(interaction) {
@@ -52,6 +74,7 @@ async function reconcileAfterFixChange(interaction) {
 }
 
 async function addFix(interaction) {
+	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 	const sourceDomain = normalizeDomain(interaction.options.getString(`source`, true));
 	const targetDomain = normalizeDomain(interaction.options.getString(`replacement`, true));
 	if (!sourceDomain || !targetDomain) {
@@ -61,15 +84,34 @@ async function addFix(interaction) {
 		throw new Error(`Source and replacement domains must be different.`);
 	}
 
+	await Servers.upsert({ guildId: interaction.guild.id });
+	const existing = await LinkFixRules.findOne({
+		raw: true,
+		where: { guildId: interaction.guild.id, sourceDomain },
+	});
 	await LinkFixRules.upsert({ guildId: interaction.guild.id, sourceDomain, targetDomain, createdBy: interaction.user.id, createdAt: new Date() });
-	await reconcileAfterFixChange(interaction);
+
+	try {
+		await reconcileAfterFixChange(interaction);
+	} catch (err) {
+		// Restore prior mapping if AutoMod reconciliation rejects the expanded domain set.
+		if (existing) {
+			await LinkFixRules.upsert(existing);
+		} else {
+			await LinkFixRules.destroy({ where: { guildId: interaction.guild.id, sourceDomain } });
+		}
+		await reconcileBlockDomains(interaction.guild.id).catch(() => null);
+		throw err;
+	}
+
 	const facebookWarning = sourceDomain === `facebook.com` || sourceDomain.endsWith(`.facebook.com`) ?
 		`\n\n⚠️ Facebook share links may disclose the sharer's profile identity. This mapping is not considered privacy-safe.` :
 		``;
-	await interaction.reply({ content: `Added **${sourceDomain}** → **${targetDomain}**.${facebookWarning}`, flags: MessageFlags.Ephemeral });
+	await interaction.editReply({ content: `Added **${sourceDomain}** → **${targetDomain}**.${facebookWarning}` });
 }
 
 async function removeFix(interaction) {
+	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 	const sourceDomain = normalizeDomain(interaction.options.getString(`source`, true));
 	if (!sourceDomain) {
 		throw new Error(`Source must be a plain domain name.`);
@@ -78,23 +120,144 @@ async function removeFix(interaction) {
 	if (removed) {
 		await reconcileAfterFixChange(interaction);
 	}
-	await interaction.reply({ content: removed ? `Removed the **${sourceDomain}** mapping.` : `No mapping exists for **${sourceDomain}**.`, flags: MessageFlags.Ephemeral });
+	await interaction.editReply({ content: removed ? `Removed the **${sourceDomain}** mapping.` : `No mapping exists for **${sourceDomain}**.` });
 }
 
 async function fixStatus(interaction) {
 	const config = await configFor(interaction.guild.id);
-	const rules = await LinkFixRules.findAll({ order: [[`sourceDomain`, `ASC`]], raw: true, where: { guildId: interaction.guild.id } });
+	const [rules, whitelistCount] = await Promise.all([
+		LinkFixRules.findAll({ order: [[`sourceDomain`, `ASC`]], raw: true, where: { guildId: interaction.guild.id } }),
+		LinkFixWhitelists.count({ where: { guildId: interaction.guild.id } }),
+	]);
 	const body = rules.length ?
 		rules.map(rule => `• ${rule.sourceDomain} → ${rule.targetDomain}`).join(`\n`) :
 		`No mappings configured. Recommended first mappings:\n${RECOMMENDED_FIX_RULES.map(rule => `• ${rule.sourceDomain} → ${rule.targetDomain}`).join(`\n`)}`;
 	const embed = new EmbedBuilder()
 		.setColor(COLOR)
 		.setTitle(`Link Fixing`)
-		.setDescription(`**${config.fixingEnabled ? `Enabled` : `Disabled`}**\n\n${body}`);
+		.setDescription(clampEmbedDescription(
+			`**${config.fixingEnabled ? `Enabled` : `Disabled`}**\n` +
+			`Whitelist entries: ${whitelistCount} (\`/links whitelist list\`)\n\n${body}`,
+		));
+	await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+}
+
+async function updateWhitelist(interaction, type, target, displayLabel) {
+	const action = interaction.options.getString(`action`, true);
+	await Servers.upsert({ guildId: interaction.guild.id });
+
+	if (action === `add`) {
+		const [, created] = await LinkFixWhitelists.findOrCreate({
+			defaults: {
+				createdAt: new Date(),
+				createdBy: interaction.user.id,
+				guildId: interaction.guild.id,
+				target,
+				type,
+			},
+			where: {
+				guildId: interaction.guild.id,
+				target,
+				type,
+			},
+		});
+		await interaction.reply({
+			content: created ?
+				`Whitelisted ${displayLabel} for link fixing.` :
+				`${displayLabel} is already whitelisted for link fixing.`,
+			flags: MessageFlags.Ephemeral,
+		});
+		return;
+	}
+
+	const removed = await LinkFixWhitelists.destroy({
+		where: {
+			guildId: interaction.guild.id,
+			target,
+			type,
+		},
+	});
+	await interaction.reply({
+		content: removed ?
+			`Removed ${displayLabel} from the link-fixing whitelist.` :
+			`${displayLabel} is not in the link-fixing whitelist.`,
+		flags: MessageFlags.Ephemeral,
+	});
+}
+
+async function handleWhitelistCommand(interaction, command) {
+	if (command === `url`) {
+		const rawUrl = interaction.options.getString(`url`, true);
+		const normalized = normalizeWhitelistUrl(rawUrl);
+		if (!normalized) {
+			throw new Error(`Enter a valid URL or domain/path, such as \`https://instagram.com/username\` or \`instagram.com/reel/abc\`.`);
+		}
+		await updateWhitelist(interaction, `url`, normalized.normalized, `\`${normalized.normalized}\``);
+		return;
+	}
+
+	if (command === `channel`) {
+		const channel = interaction.options.getChannel(`channel`, true);
+		await updateWhitelist(interaction, `channel`, channel.id, `<#${channel.id}>`);
+		return;
+	}
+
+	if (command === `user`) {
+		const user = interaction.options.getUser(`user`, true);
+		await updateWhitelist(interaction, `user`, user.id, `<@${user.id}>`);
+		return;
+	}
+
+	if (command === `role`) {
+		const role = interaction.options.getRole(`role`, true);
+		await updateWhitelist(interaction, `role`, role.id, `<@&${role.id}>`);
+		return;
+	}
+
+	const entries = await LinkFixWhitelists.findAll({
+		order: [[`type`, `ASC`], [`target`, `ASC`]],
+		raw: true,
+		where: { guildId: interaction.guild.id },
+	});
+	const grouped = {
+		channel: [],
+		role: [],
+		url: [],
+		user: [],
+	};
+	for (const entry of entries) {
+		if (grouped[entry.type]) {
+			grouped[entry.type].push(entry.target);
+		}
+	}
+
+	const sections = [];
+	if (grouped.url.length) {
+		sections.push(`**URLs / Paths**\n${grouped.url.map(value => `• \`${value}\``).join(`\n`)}`);
+	}
+	if (grouped.channel.length) {
+		sections.push(`**Channels**\n${grouped.channel.map(id => `• <#${id}>`).join(`\n`)}`);
+	}
+	if (grouped.user.length) {
+		sections.push(`**Users**\n${grouped.user.map(id => `• <@${id}>`).join(`\n`)}`);
+	}
+	if (grouped.role.length) {
+		sections.push(`**Roles**\n${grouped.role.map(id => `• <@&${id}>`).join(`\n`)}`);
+	}
+
+	const embed = new EmbedBuilder()
+		.setColor(COLOR)
+		.setTitle(`Link Fixing Whitelist`)
+		.setDescription(clampEmbedDescription(
+			sections.length ?
+				sections.join(`\n\n`) :
+				`No link-fixing whitelist entries configured. Matching URLs, channels, users, or roles skip automatic link rewriting.`,
+		));
 	await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
 }
 
 async function addBlock(interaction) {
+	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 	const normalized = normalizeDomain(interaction.options.getString(`domain`, true));
 	const domain = normalized?.replace(/^www\./u, ``);
 	if (!domain) {
@@ -108,16 +271,18 @@ async function addBlock(interaction) {
 	const existingRules = await LinkBlockRules.findAll({ raw: true, where: { guildId: interaction.guild.id } });
 	const existingRule = existingRules.find(rule => rule.domain === domain);
 	if (existingRule && !existingRule.isGenerated) {
-		return interaction.reply({ content: `**${domain}** and its known affiliates are already blocked.`, flags: MessageFlags.Ephemeral });
+		await interaction.editReply({ content: `**${domain}** and its known affiliates are already blocked.` });
+		return;
 	}
 	const rootDomains = existingRules.filter(rule => !rule.isGenerated).map(rule => rule.domain);
 	const expectedDomains = new Set([...rootDomains, domain].flatMap(root => expandAffiliateDomains(root, fixRules)));
 	if (expectedDomains.size > MAX_BLOCKED_DOMAINS) {
 		throw new Error(`This server has reached Discord's ${MAX_BLOCKED_DOMAINS}-domain AutoMod limit.`);
 	}
-	if (existingRule) {
-		await LinkBlockRules.update({ createdBy: interaction.user.id, isGenerated: false }, { where: { id: existingRule.id } });
-	} else {
+
+	const config = await configFor(interaction.guild.id);
+	const createdRule = existingRule ?
+		null :
 		await LinkBlockRules.create({
 			createdAt: new Date(),
 			createdBy: interaction.user.id,
@@ -125,19 +290,32 @@ async function addBlock(interaction) {
 			guildId: interaction.guild.id,
 			isGenerated: false,
 		});
+	if (existingRule) {
+		await LinkBlockRules.update({ createdBy: interaction.user.id, isGenerated: false }, { where: { id: existingRule.id } });
 	}
-	const domains = await reconcileBlockDomains(interaction.guild.id);
-	const config = await configFor(interaction.guild.id);
-	if (config.blockingEnabled) {
-		await syncBlockRule(interaction.guild, domains, true);
+
+	try {
+		const domains = await reconcileBlockDomains(interaction.guild.id);
+		if (config.blockingEnabled) {
+			await syncBlockRule(interaction.guild, domains, true);
+		}
+	} catch (err) {
+		if (createdRule) {
+			await LinkBlockRules.destroy({ where: { id: createdRule.id } });
+		} else if (existingRule) {
+			await LinkBlockRules.update({ createdBy: existingRule.createdBy, isGenerated: existingRule.isGenerated }, { where: { id: existingRule.id } });
+		}
+		await reconcileBlockDomains(interaction.guild.id).catch(() => null);
+		throw err;
 	}
-	await interaction.reply({
+
+	await interaction.editReply({
 		content: `Blocked anywhere in a message: ${affiliateDomains.map(candidate => `**${candidate}**`).join(`, `)}.`,
-		flags: MessageFlags.Ephemeral,
 	});
 }
 
 async function removeBlock(interaction) {
+	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 	const normalized = normalizeDomain(interaction.options.getString(`domain`, true));
 	const domain = normalized?.replace(/^www\./u, ``);
 	if (!domain) {
@@ -153,15 +331,15 @@ async function removeBlock(interaction) {
 	if (removed && config.blockingEnabled) {
 		await syncBlockRule(interaction.guild, domains, true);
 	}
-	await interaction.reply({
+	await interaction.editReply({
 		content: removed ?
 			`Removed **${domain}** and its known affiliates from the blocklist.` :
 			`**${domain}** and its known affiliates are not blocked.`,
-		flags: MessageFlags.Ephemeral,
 	});
 }
 
 async function blockStatus(interaction) {
+	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 	const config = await configFor(interaction.guild.id);
 	const rules = await LinkBlockRules.findAll({ order: [[`domain`, `ASC`]], raw: true, where: { guildId: interaction.guild.id } });
 	let sync = `Not created`;
@@ -181,8 +359,8 @@ async function blockStatus(interaction) {
 	const embed = new EmbedBuilder()
 		.setColor(COLOR)
 		.setTitle(`Link Blocking`)
-		.setDescription(`**${config.blockingEnabled ? `Enabled` : `Disabled`}**\nAutoMod: ${sync}\n\n${domains}`);
-	await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+		.setDescription(clampEmbedDescription(`**${config.blockingEnabled ? `Enabled` : `Disabled`}**\nAutoMod: ${sync}\n\n${domains}`));
+	await interaction.editReply({ embeds: [embed] });
 }
 
 function addToggleCommands(group) {
@@ -205,6 +383,22 @@ module.exports = {
 				))
 			.addSubcommand(command => command.setName(`remove`).setDescription(`Remove a domain mapping.`)
 				.addStringOption(option => domainOption(option, `source`, `Original domain to remove.`))))
+		.addSubcommandGroup(group => group.setName(`whitelist`).setDescription(`Manage link-fixing whitelist exemptions.`)
+			.addSubcommand(command => command.setName(`url`).setDescription(`Whitelist a URL or profile/path prefix from link fixing.`)
+				.addStringOption(addActionOption)
+				.addStringOption(option =>
+					option.setName(`url`).setDescription(`URL or domain/path, such as https://instagram.com/username.`).setRequired(true).setMaxLength(200),
+				))
+			.addSubcommand(command => command.setName(`channel`).setDescription(`Whitelist a channel from link fixing.`)
+				.addStringOption(addActionOption)
+				.addChannelOption(option => option.setName(`channel`).setDescription(`Channel to whitelist.`).setRequired(true)))
+			.addSubcommand(command => command.setName(`user`).setDescription(`Whitelist a user from link fixing.`)
+				.addStringOption(addActionOption)
+				.addUserOption(option => option.setName(`user`).setDescription(`User to whitelist.`).setRequired(true)))
+			.addSubcommand(command => command.setName(`role`).setDescription(`Whitelist a role from link fixing.`)
+				.addStringOption(addActionOption)
+				.addRoleOption(option => option.setName(`role`).setDescription(`Role to whitelist.`).setRequired(true)))
+			.addSubcommand(command => command.setName(`list`).setDescription(`List link-fixing whitelist entries.`)))
 		.addSubcommandGroup(group => addToggleCommands(group.setName(`block`).setDescription(`Configure blocked link sources.`))
 			.addSubcommand(command => command.setName(`add`).setDescription(`Add a blocked domain and its subdomains.`)
 				.addStringOption(option => domainOption(option, `domain`, `Domain to block.`, MAX_BLOCKED_DOMAIN_LENGTH)))
@@ -214,6 +408,7 @@ module.exports = {
 		.setContexts(InteractionContextType.Guild),
 	help: { category: `management`, permissions: [PermissionFlagsBits.ManageGuild], entries: [
 		{ command: `/links fix`, description: `manage automatic embed-friendly domain mappings.` },
+		{ command: `/links whitelist`, description: `exempt URLs, channels, users, or roles from link fixing.` },
 		{ command: `/links block`, description: `manage AutoMod-backed blocked link sources.` },
 	] },
 	async execute(interaction) {
@@ -224,6 +419,9 @@ module.exports = {
 		const group = interaction.options.getSubcommandGroup();
 		const command = interaction.options.getSubcommand();
 		try {
+			if (group === `whitelist`) {
+				return await handleWhitelistCommand(interaction, command);
+			}
 			if (command === `enable` || command === `disable`) {
 				return await setEnabled(interaction, group, command === `enable`);
 			}
@@ -244,7 +442,7 @@ module.exports = {
 			}
 			return await blockStatus(interaction);
 		} catch (err) {
-			return interaction.reply({ content: err.message || `Unable to update links.`, flags: MessageFlags.Ephemeral });
+			return sendEphemeralNotice(interaction, err.message || `Unable to update links.`);
 		}
 	},
 };

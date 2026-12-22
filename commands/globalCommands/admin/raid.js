@@ -17,8 +17,10 @@ const {
 	SlashCommandBuilder,
 	StringSelectMenuBuilder,
 	StringSelectMenuOptionBuilder,
+	UserSelectMenuBuilder,
 } = require(`discord.js`);
 const {
+	STAFF_SPAM_ACTIONS,
 	auditRaidConfiguration,
 	buildIncidentEmbed,
 	buildRaidAuditEmbed,
@@ -26,28 +28,32 @@ const {
 	buildRaidStatusEmbed,
 	formatChannel,
 	formatRole,
+	formatStaffSpamAction,
 	formatYesNo,
 	getIncidentDetails,
 	getRaidConfig,
 	listRecentIncidents,
+	parseBreakGlassUserIds,
 	postIncidentEvidence,
 	postIncidentReport,
 	quarantineUser,
 	releaseUser,
 	saveRaidConfig,
+	serializeBreakGlassUserIds,
 	syncQuarantineOverwrites,
+	validateQuarantineRole,
 } = require(`../../../utils/raidProtection.js`);
 const { error: logError } = require(`../../../utils/writeLog.js`);
 const { requireManageServer } = require(`../../../utils/commandPermissions.js`);
+const { createPendingSessionStore } = require(`../../../utils/pendingSessions.js`);
 
 const RAID_COLOR = 0xed4245;
 const EMBED_FIELD_VALUE_LIMIT = 1024;
 const QUARANTINE_ROLE_NAME = `Quarantine`;
 // Setup and sync confirmations are temporary Discord component flows. The saved
-// policy lives in RaidConfigs; these maps only hold drafts until the user clicks
-// Submit/Confirm or the process restarts.
-const pendingRaidSetups = new Map();
-const pendingRaidSyncs = new Map();
+// policy lives in RaidConfigs; these stores expire abandoned drafts automatically.
+const pendingRaidSetups = createPendingSessionStore();
+const pendingRaidSyncs = createPendingSessionStore();
 const textChannelTypes = [
 	ChannelType.GuildText,
 	ChannelType.GuildAnnouncement,
@@ -133,6 +139,18 @@ function formatRaidEnabledState(config) {
 		`No. Ready to enable.`;
 }
 
+function formatBreakGlassSummary(config) {
+	const users = parseBreakGlassUserIds(config.breakGlassUserIds);
+	const parts = [];
+	if (config.breakGlassRoleId) {
+		parts.push(`Role: ${formatRole(config.breakGlassRoleId)}`);
+	}
+	if (users.length) {
+		parts.push(`Users: ${users.map(id => `<@${id}>`).join(`, `)}`);
+	}
+	return parts.length ? parts.join(` | `) : `Server owner only`;
+}
+
 // The home page is the setup wizard's table of contents and status summary. It
 // mirrors the saved config shape so administrators can review all policy choices
 // before submitting.
@@ -149,7 +167,9 @@ function buildHomeContent(config) {
 - Join Spike: ${config.joinSpikeCount} joins / ${config.joinSpikeSeconds}s
 - Quarantine: ${formatYesNo(config.actionQuarantine)}
 - Timeout: ${formatYesNo(config.actionTimeout)} (${config.timeoutMinutes}m)
-- Delete Spam: ${formatYesNo(config.actionDelete)}${status}`;
+- Delete Spam: ${formatYesNo(config.actionDelete)}
+- Staff Spam Policy: ${formatStaffSpamAction(config.staffSpamAction)}
+- Admin Break-Glass: ${formatBreakGlassSummary(config)}${status}`;
 }
 
 function buildBackToSetupButton(parentSetupId) {
@@ -164,7 +184,19 @@ function buildBackToSetupButton(parentSetupId) {
 }
 
 function buildHomeComponents(setupId, parentSetupId = null) {
-	const components = [
+	const secondRowButtons = [
+		new ButtonBuilder()
+			.setCustomId(`raid:${setupId}:setup:page:ownerPolicy`)
+			.setLabel(`Admin Policy`)
+			.setStyle(ButtonStyle.Secondary),
+	];
+	const backToSetupButton = buildBackToSetupButton(parentSetupId);
+
+	if (backToSetupButton) {
+		secondRowButtons.push(backToSetupButton);
+	}
+
+	return [
 		new ActionRowBuilder().addComponents(
 			new ButtonBuilder()
 				.setCustomId(`raid:${setupId}:setup:page:toggles`)
@@ -187,15 +219,8 @@ function buildHomeComponents(setupId, parentSetupId = null) {
 				.setLabel(`Submit`)
 				.setStyle(ButtonStyle.Success),
 		),
+		new ActionRowBuilder().addComponents(secondRowButtons),
 	];
-
-	const backToSetupButton = buildBackToSetupButton(parentSetupId);
-
-	if (backToSetupButton) {
-		components.push(new ActionRowBuilder().addComponents(backToSetupButton));
-	}
-
-	return components;
 }
 
 function buildBackRow(setupId, parentSetupId = null) {
@@ -294,6 +319,61 @@ function buildActionComponents(setupId, parentSetupId = null) {
 	];
 }
 
+function buildOwnerPolicyContent(config, isServerOwner) {
+	const status = config.statusMessage ? `\n### ${config.statusMessage}` : ``;
+	const ownerNotice = isServerOwner ?
+		`` :
+		`\n-# Only the server owner can modify Staff Spam Policy or Admin Break-Glass responders.`;
+
+	return `## Raid Admin Policy (Server Owner Only)
+- Staff Spam Policy: ${formatStaffSpamAction(config.staffSpamAction)}
+- Break-Glass Role: ${formatRole(config.breakGlassRoleId)}
+- Break-Glass Users: ${parseBreakGlassUserIds(config.breakGlassUserIds).map(id => `<@${id}>`).join(`, `) || `None`}${ownerNotice}${status}`;
+}
+
+function buildOwnerPolicyComponents(setupId, parentSetupId = null, isServerOwner = false) {
+	if (!isServerOwner) {
+		return [buildBackRow(setupId, parentSetupId)];
+	}
+
+	return [
+		new ActionRowBuilder().addComponents(
+			new StringSelectMenuBuilder()
+				.setCustomId(`raid:${setupId}:setup:staffSpamAction`)
+				.setPlaceholder(`Automated staff/admin spam policy:`)
+				.addOptions(
+					new StringSelectMenuOptionBuilder()
+						.setLabel(`Alert only (Default)`)
+						.setDescription(`Alert moderators without quarantining, stripping roles, or deleting staff messages.`)
+						.setValue(STAFF_SPAM_ACTIONS.ALERT_ONLY),
+					new StringSelectMenuOptionBuilder()
+						.setLabel(`Contain & strip roles`)
+						.setDescription(`Apply actions and strip removable roles below Hachi if an admin trips spam detection.`)
+						.setValue(STAFF_SPAM_ACTIONS.CONTAIN),
+				),
+		),
+		buildRoleSelect(`raid:${setupId}:setup:breakGlassRole`, `Break-glass responder role (optional):`),
+		new ActionRowBuilder().addComponents(
+			new UserSelectMenuBuilder()
+				.setCustomId(`raid:${setupId}:setup:breakGlassUsers`)
+				.setPlaceholder(`Break-glass responder users (up to 10):`)
+				.setMinValues(0)
+				.setMaxValues(10),
+		),
+		new ActionRowBuilder().addComponents(
+			new ButtonBuilder()
+				.setCustomId(`raid:${setupId}:setup:clearBreakGlassRole`)
+				.setLabel(`Clear Break-Glass Role`)
+				.setStyle(ButtonStyle.Secondary),
+			new ButtonBuilder()
+				.setCustomId(`raid:${setupId}:setup:clearBreakGlassUsers`)
+				.setLabel(`Clear Break-Glass Users`)
+				.setStyle(ButtonStyle.Secondary),
+		),
+		buildBackRow(setupId, parentSetupId),
+	];
+}
+
 async function getPendingSetup(interaction, setupId) {
 	const pendingSetup = pendingRaidSetups.get(setupId);
 
@@ -335,6 +415,13 @@ async function showPage(interaction, setupId, pendingSetup, page) {
 		await updateSetup(interaction, buildThresholdContent(pendingSetup), buildThresholdComponents(setupId, pendingSetup.parentSetupId));
 	} else if (page === `actions`) {
 		await updateSetup(interaction, buildActionContent(pendingSetup), buildActionComponents(setupId, pendingSetup.parentSetupId));
+	} else if (page === `ownerPolicy`) {
+		const isServerOwner = interaction.guild.ownerId === interaction.user.id;
+		await updateSetup(
+			interaction,
+			buildOwnerPolicyContent(pendingSetup, isServerOwner),
+			buildOwnerPolicyComponents(setupId, pendingSetup.parentSetupId, isServerOwner),
+		);
 	} else {
 		await showHome(interaction, setupId, pendingSetup);
 	}
@@ -401,6 +488,13 @@ async function createOrSelectQuarantineRole(interaction, selectedRoleId) {
 	};
 }
 
+async function resolveActorMember(interaction) {
+	if (interaction.member?.roles?.highest && interaction.member?.permissions) {
+		return interaction.member;
+	}
+	return interaction.guild.members.fetch(interaction.user.id).catch(() => interaction.member || null);
+}
+
 async function submitSetup(interaction, setupId, pendingSetup) {
 	const validationError = validateSetup(pendingSetup);
 
@@ -410,13 +504,36 @@ async function submitSetup(interaction, setupId, pendingSetup) {
 		return;
 	}
 
+	const existingConfig = await getRaidConfig(pendingSetup.guildId);
+	const actorMember = await resolveActorMember(interaction);
+
+	if (pendingSetup.quarantineRoleId && pendingSetup.quarantineRoleId !== existingConfig.quarantineRoleId) {
+		const roleCheck = await validateQuarantineRole(interaction.guild, pendingSetup.quarantineRoleId, { actorMember });
+		if (!roleCheck.ok) {
+			Object.assign(pendingSetup, { statusMessage: roleCheck.reason });
+			await showPage(interaction, setupId, pendingSetup, `toggles`);
+			return;
+		}
+	}
+
+	// Only the server owner may save changes to owner-restricted admin policy fields.
+	const isServerOwner = interaction.guild.ownerId === interaction.user.id;
+	const toSave = isServerOwner ?
+		pendingSetup :
+		{
+			...pendingSetup,
+			breakGlassRoleId: existingConfig.breakGlassRoleId,
+			breakGlassUserIds: existingConfig.breakGlassUserIds,
+			staffSpamAction: existingConfig.staffSpamAction,
+		};
+
 	pendingSetup.statusMessage = null;
-	await saveRaidConfig(pendingSetup.guildId, pendingSetup);
+	await saveRaidConfig(pendingSetup.guildId, toSave);
 	pendingRaidSetups.delete(setupId);
 
 	await updateSetup(
 		interaction,
-		`${buildHomeContent(pendingSetup)}
+		`${buildHomeContent(toSave)}
 ### Settings saved.
 - Run \`/raid audit\` to check quarantine reliability.`,
 		[],
@@ -443,12 +560,48 @@ async function handleSetupField(interaction, setupId, pendingSetup, action, fiel
 		return;
 	}
 
+	const ownerOnlyActions = [`staffSpamAction`, `breakGlassRole`, `breakGlassUsers`, `clearBreakGlassRole`, `clearBreakGlassUsers`];
+	if (ownerOnlyActions.includes(action)) {
+		if (interaction.guild.ownerId !== interaction.user.id) {
+			pendingSetup.statusMessage = `Only the server owner can change Staff Spam Policy or Admin Break-Glass settings.`;
+			await showPage(interaction, setupId, pendingSetup, `ownerPolicy`);
+			return;
+		}
+
+		if (action === `staffSpamAction`) {
+			pendingSetup.staffSpamAction = interaction.values?.[0] || STAFF_SPAM_ACTIONS.ALERT_ONLY;
+		} else if (action === `breakGlassRole`) {
+			const selectedRoleId = interaction.values?.[0] || null;
+			const role = selectedRoleId ? interaction.guild.roles.cache.get(selectedRoleId) || await interaction.guild.roles.fetch(selectedRoleId).catch(() => null) : null;
+			if (role && (role.id === interaction.guild.id || role.managed)) {
+				pendingSetup.statusMessage = `Select a regular server role for Break-Glass responders (not @everyone or a managed role).`;
+			} else {
+				pendingSetup.breakGlassRoleId = selectedRoleId;
+			}
+		} else if (action === `breakGlassUsers`) {
+			pendingSetup.breakGlassUserIds = serializeBreakGlassUserIds(interaction.values || []);
+		} else if (action === `clearBreakGlassRole`) {
+			pendingSetup.breakGlassRoleId = null;
+		} else if (action === `clearBreakGlassUsers`) {
+			pendingSetup.breakGlassUserIds = null;
+		}
+
+		await showPage(interaction, setupId, pendingSetup, `ownerPolicy`);
+		return;
+	}
+
 	const selectedValue = interaction.values?.[0] || null;
 
 	if (action === `enabled`) {
 		pendingSetup.enabled = selectedValue === `yes`;
 	} else if (action === `quarantineRole`) {
-		pendingSetup.quarantineRoleId = selectedValue;
+		const actorMember = await resolveActorMember(interaction);
+		const roleCheck = await validateQuarantineRole(interaction.guild, selectedValue, { actorMember });
+		if (!roleCheck.ok) {
+			pendingSetup.statusMessage = roleCheck.reason;
+		} else {
+			pendingSetup.quarantineRoleId = selectedValue;
+		}
 	} else if (action === `moderatorRole`) {
 		pendingSetup.moderatorRoleId = selectedValue;
 	} else if (action === `alertChannel`) {
@@ -839,10 +992,11 @@ module.exports = {
 
 				await interaction.reply({ embeds: [buildRaidStatusEmbed(config)], flags: MessageFlags.Ephemeral });
 			} else if (subcommand === `audit`) {
+				await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 				const config = await getRaidConfig(interaction.guild.id);
 				const audit = await auditRaidConfiguration(interaction.guild, config);
 
-				await interaction.reply({ embeds: [buildRaidAuditEmbed(config, audit)], flags: MessageFlags.Ephemeral });
+				await interaction.editReply({ embeds: [buildRaidAuditEmbed(config, audit)] });
 			} else if (subcommand === `drill`) {
 				await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
@@ -904,20 +1058,22 @@ module.exports = {
 			} else if (subcommand === `sync`) {
 				await openSyncConfirmation(interaction);
 			} else if (subcommand === `quarantine`) {
+				await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 				const user = interaction.options.getUser(`user`, true);
-				const result = await quarantineUser(interaction.guild, user.id);
+				const actorMember = await resolveActorMember(interaction);
+				const result = await quarantineUser(interaction.guild, user.id, `Manual raid quarantine`, { actorMember });
 
-				await interaction.reply({
-					content: result.ok ? `Quarantined ${user}.` : result.reason,
-					flags: MessageFlags.Ephemeral,
+				await interaction.editReply({
+					content: result.ok ? (result.message || `Quarantined ${user}.`) : result.reason,
 				});
 			} else if (subcommand === `release`) {
+				await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 				const user = interaction.options.getUser(`user`, true);
-				const result = await releaseUser(interaction.guild, user.id);
+				const actorMember = await resolveActorMember(interaction);
+				const result = await releaseUser(interaction.guild, user.id, { actorMember });
 
-				await interaction.reply({
-					content: result.ok ? `Released ${user}.` : result.reason,
-					flags: MessageFlags.Ephemeral,
+				await interaction.editReply({
+					content: result.ok ? (result.message || `Released ${user}.`) : result.reason,
 				});
 			}
 		} catch (err) {

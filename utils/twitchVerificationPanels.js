@@ -80,10 +80,11 @@ function panelPayload() {
 }
 
 function channelFailure(guild, channel) {
-	if (!channel?.isTextBased?.() || !channel.send) {
+	const botMember = guild?.members?.me;
+	if (!channel?.isTextBased?.() || !channel.send || !botMember) {
 		return `unavailable`;
 	}
-	const permissions = channel.permissionsFor(guild.members.me);
+	const permissions = channel.permissionsFor(botMember);
 	const missing = [];
 	if (!permissions?.has(PermissionFlagsBits.ViewChannel)) {
 		missing.push(`view`);
@@ -113,6 +114,9 @@ async function fetchPanelMessage(client, panel) {
 	const guild = client.guilds.cache.get(panel.guildId) || await client.guilds.fetch(panel.guildId).catch(() => null);
 	if (!guild) {
 		return { failure: `guild-unavailable` };
+	}
+	if (!guild.members.me && typeof guild.members.fetchMe === `function`) {
+		await guild.members.fetchMe().catch(() => null);
 	}
 	const channel = await guild.channels.fetch(panel.channelId).catch(() => null);
 	const failure = channelFailure(guild, channel);

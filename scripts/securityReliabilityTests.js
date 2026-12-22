@@ -1,0 +1,243 @@
+// Focused regression tests for security hardening, admin containment, link-fixing
+// whitelists, database fingerprints, and reliability bounds.
+const { Buffer } = require(`node:buffer`);
+const { PermissionFlagsBits, PermissionsBitField } = require(`discord.js`);
+const {
+	decryptSecretValue,
+	encryptSecretValue,
+	generateSecretKey,
+	redactSecretText,
+} = require(`../config/secretEncryption.js`);
+const {
+	databaseKeyFingerprint,
+	databaseKeyFingerprintMatches,
+} = require(`../database/dbEncryption.js`);
+const {
+	fixSocialUrl,
+	hasHttpUrl,
+	normalizeDomain,
+	normalizeWhitelistUrl,
+	rewriteInstagramShare,
+} = require(`../utils/socialLinks.js`);
+const {
+	buildRaidAlertEmbed,
+	isBreakGlassResponder,
+	stripRemovableRolesForAdminContainment,
+	validateQuarantineRole,
+} = require(`../utils/raidProtection.js`);
+const { getPanelRoleLimit } = require(`../utils/reactionRoles.js`);
+const { splitAnnouncementText } = require(`../utils/announcements.js`);
+const { createPendingSessionStore } = require(`../utils/pendingSessions.js`);
+
+function assert(condition, message) {
+	if (!condition) {
+		throw new Error(message);
+	}
+}
+
+async function runSecurityReliabilityTests(test) {
+	await test(`AES-256-GCM rejects truncated auth tags and redacts JSON/Bearer secrets`, () => {
+		const key = generateSecretKey();
+		const encrypted = encryptSecretValue(`TOKEN`, `secret-bot-token-value`, key);
+		const parts = encrypted.split(`:`);
+		const truncatedTag = Buffer.from(parts[5], `base64url`).subarray(0, 4).toString(`base64url`);
+		const tampered = [...parts.slice(0, 5), truncatedTag, parts[6]].join(`:`);
+
+		let rejected = false;
+		try {
+			decryptSecretValue(`TOKEN`, tampered, key);
+		} catch {
+			rejected = true;
+		}
+		assert(rejected, `decryptSecretValue accepted a truncated GCM authentication tag.`);
+
+		const sampleJson = JSON.stringify({
+			Authorization: `Bearer supersecrettoken1234567890`,
+			clientSecret: `my-client-secret`,
+			token: `my-bot-token`,
+		}, null, 2);
+		const redacted = redactSecretText(sampleJson);
+		assert(!redacted.includes(`supersecrettoken1234567890`), `redactSecretText leaked Bearer token.`);
+		assert(!redacted.includes(`my-client-secret`), `redactSecretText leaked spaced JSON clientSecret.`);
+		assert(!redacted.includes(`my-bot-token`), `redactSecretText leaked spaced JSON token.`);
+	});
+
+	await test(`database key fingerprints use scrypt and match legacy sha256 sidecars`, () => {
+		const key = `smoke-passphrase-key-123`;
+		const fingerprint = databaseKeyFingerprint(key);
+		assert(fingerprint.startsWith(`scrypt:`), `New database key fingerprints should use scrypt.`);
+		assert(databaseKeyFingerprintMatches(key, fingerprint), `scrypt fingerprint should match its own key.`);
+		assert(!databaseKeyFingerprintMatches(`wrong-key`, fingerprint), `scrypt fingerprint should reject a different key.`);
+
+		const crypto = require(`node:crypto`);
+		const legacy = `sha256:${crypto.createHash(`sha256`).update(`hachi-db-key-v1`).update(`\0`).update(key).digest(`hex`)}`;
+		assert(databaseKeyFingerprintMatches(key, legacy), `Legacy sha256 HachiGen backup metadata should remain recognized.`);
+	});
+
+	await test(`raid quarantine role validation blocks elevated roles and respects break-glass policy`, async () => {
+		const makeRole = ({ id, managed = false, name, perms = [], position = 1 }) => ({
+			comparePositionTo: other => position - (other?.position || 0),
+			id,
+			managed,
+			name,
+			permissions: new PermissionsBitField(perms),
+			position,
+		});
+		const botRole = makeRole({ id: `bot`, managed: true, name: `Hachi`, perms: [PermissionFlagsBits.ManageRoles], position: 10 });
+		const adminRole = makeRole({ id: `admin`, name: `Admin`, perms: [PermissionFlagsBits.Administrator], position: 5 });
+		const safeRole = makeRole({ id: `quarantine`, name: `Quarantine`, perms: [], position: 2 });
+		const guild = {
+			id: `guild-1`,
+			ownerId: `owner-1`,
+			members: {
+				me: {
+					id: `bot-user`,
+					permissions: new PermissionsBitField([PermissionFlagsBits.ManageRoles]),
+					roles: { highest: botRole },
+				},
+			},
+			roles: {
+				cache: new Map([[adminRole.id, adminRole], [safeRole.id, safeRole]]),
+			},
+		};
+		const manageGuildOnlyActor = {
+			id: `mod-1`,
+			permissions: new PermissionsBitField([PermissionFlagsBits.ManageGuild]),
+			roles: { cache: new Map(), highest: makeRole({ id: `mod-role`, name: `Mod`, position: 6 }) },
+		};
+		const manageRolesActor = {
+			id: `mod-2`,
+			permissions: new PermissionsBitField([PermissionFlagsBits.ManageGuild, PermissionFlagsBits.ManageRoles]),
+			roles: { cache: new Map([[`bg-role`, {}]]), highest: makeRole({ id: `mod-role-2`, name: `Mod`, position: 6 }) },
+		};
+
+		const adminResult = await validateQuarantineRole(guild, adminRole, { actorMember: manageRolesActor });
+		assert(!adminResult.ok, `Quarantine role validation must reject roles with Administrator.`);
+
+		const missingPermResult = await validateQuarantineRole(guild, safeRole, { actorMember: manageGuildOnlyActor });
+		assert(!missingPermResult.ok, `ManageGuild-only member should not select a quarantine role without ManageRoles.`);
+
+		const safeResult = await validateQuarantineRole(guild, safeRole, { actorMember: manageRolesActor });
+		assert(safeResult.ok, `Safe quarantine role below actor and bot should be accepted.`);
+
+		const config = { breakGlassRoleId: `bg-role`, breakGlassUserIds: JSON.stringify([`123456789012345678`, `not-a-snowflake`]) };
+		assert(isBreakGlassResponder(guild, { id: `owner-1`, roles: { cache: new Map() } }, config), `Server owner should qualify as break-glass responder.`);
+		assert(isBreakGlassResponder(guild, manageRolesActor, config), `Break-glass role holder should qualify.`);
+		assert(isBreakGlassResponder(guild, { id: `123456789012345678`, roles: { cache: new Map() } }, config), `Valid break-glass snowflake user ID should qualify.`);
+		assert(!isBreakGlassResponder(guild, { id: `not-a-snowflake`, roles: { cache: new Map() } }, config), `Non-snowflake break-glass IDs should be ignored.`);
+		assert(!isBreakGlassResponder(guild, manageGuildOnlyActor, config), `Unlisted member should not qualify as break-glass responder.`);
+
+		// Verify admin role-stripping aborts before removing lower roles when an
+		// unremovable Administrator role is above Hachi, and succeeds when all
+		// Administrator roles are below Hachi.
+		const highAdminRole = makeRole({ id: `high-admin`, name: `HighAdmin`, perms: [PermissionFlagsBits.Administrator], position: 20 });
+		const lowerRole = makeRole({ id: `member-role`, name: `Member`, perms: [], position: 3 });
+		let removedWhenBlocked = false;
+		const blockedAdminMember = {
+			roles: {
+				cache: new Map([[highAdminRole.id, highAdminRole], [lowerRole.id, lowerRole]]),
+				remove: async () => {
+					removedWhenBlocked = true;
+				},
+			},
+		};
+		const blockedStrip = await stripRemovableRolesForAdminContainment(
+			guild,
+			blockedAdminMember,
+			{ quarantineRoleId: safeRole.id },
+			guild.members.me,
+			`test`,
+		);
+		assert(!removedWhenBlocked, `Lower roles must not be stripped when an unremovable Administrator role remains.`);
+		assert(blockedStrip.strippedRoles.length === 0, `No roles should be reported stripped when containment is blocked.`);
+		assert(blockedStrip.remainingAdminRoles.length === 1 && blockedStrip.remainingAdminRoles[0].name === `HighAdmin`, `Unremovable admin role should be reported.`);
+
+		let removedRoles = [];
+		const containableAdminMember = {
+			roles: {
+				cache: new Map([[adminRole.id, adminRole], [lowerRole.id, lowerRole], [safeRole.id, safeRole]]),
+				remove: async roles => {
+					removedRoles = roles.map(role => role.id);
+				},
+			},
+		};
+		const containedStrip = await stripRemovableRolesForAdminContainment(
+			guild,
+			containableAdminMember,
+			{ quarantineRoleId: safeRole.id },
+			guild.members.me,
+			`test`,
+		);
+		assert(containedStrip.remainingAdminRoles.length === 0, `Containable admin should have no remaining admin roles.`);
+		assert(
+			removedRoles.includes(adminRole.id) && removedRoles.includes(lowerRole.id) && !removedRoles.includes(safeRole.id),
+			`Containable admin should strip removable roles without removing quarantine.`,
+		);
+
+		// Verify live raid alert embeds surface containment warnings while drills omit them.
+		const alertWithWarnings = buildRaidAlertEmbed(
+			{ id: 42, triggerType: `message_spam` },
+			{ actionDelete: true, actionQuarantine: true, actionTimeout: true, timeoutMinutes: 60 },
+			{
+				actionErrors: [`Timeout failed: Missing Permissions`, `Administrator role(s) above Hachi or managed could not be stripped: HighAdmin.`],
+				actionFailures: 2,
+				attachmentCount: 0,
+				messageCount: 5,
+				uniqueContentCount: 1,
+			},
+		).toJSON();
+		const warningField = alertWithWarnings.fields.find(field => field.name === `Containment Warnings`);
+		assert(Boolean(warningField) && warningField.value.includes(`Timeout failed: Missing Permissions`), `Alert embed should include Containment Warnings when actions fail.`);
+
+		const drillAlert = buildRaidAlertEmbed(
+			{ id: `DRILL-1`, triggerType: `message_spam` },
+			{ actionDelete: true, actionQuarantine: true, actionTimeout: false, timeoutMinutes: 60 },
+			{ actionErrors: [`ignored`], actionFailures: 1, attachmentCount: 0, messageCount: 5, uniqueContentCount: 1 },
+			{ drill: true },
+		).toJSON();
+		assert(!drillAlert.fields.some(field => field.name === `Containment Warnings`), `Drill alert embeds should not include Containment Warnings.`);
+	});
+
+	await test(`link fixing skips Instagram profile links, respects whitelists and spoilers, and normalizes domains`, () => {
+		const rules = [{ sourceDomain: `instagram.com`, targetDomain: `www.kkinstagram.com` }];
+
+		assert(normalizeDomain(`example.com..`) === `example.com`, `normalizeDomain should strip multiple trailing dots.`);
+		assert(!hasHttpUrl(`just chatting without links`), `hasHttpUrl should skip plain text without URLs.`);
+		assert(hasHttpUrl(`check https://instagram.com/reel/abc123`), `hasHttpUrl should detect URLs.`);
+
+		assert(
+			fixSocialUrl(`https://www.instagram.com/fearlesskenji/`, rules) === null,
+			`Bare Instagram profile links should not be rewritten to KKInstagram.`,
+		);
+		assert(
+			fixSocialUrl(`https://www.instagram.com/reel/ABC123/?igsh=xyz`, rules)?.url === `https://www.kkinstagram.com/reel/ABC123/`,
+			`Instagram reel URLs should still be rewritten when not whitelisted.`,
+		);
+		assert(
+			fixSocialUrl(`https://www.instagram.com/reel/ABC123/?igsh=xyz`, rules, {
+				whitelistUrls: [normalizeWhitelistUrl(`https://instagram.com/reel/ABC123`).normalized],
+			}) === null,
+			`Whitelisted reel URLs should be skipped.`,
+		);
+		assert(
+			rewriteInstagramShare(`||https://www.instagram.com/reel/ABC123/||`, rules) === null,
+			`Spoilered Instagram URLs should not be unspoilered.`,
+		);
+	});
+
+	await test(`reaction-role panel limit, announcement splitting, and session store bounds hold`, () => {
+		assert(getPanelRoleLimit() === 20, `Reaction-role per-message limit must match Discord's 20-reaction cap.`);
+
+		const chunks = splitAnnouncementText(`a`.repeat(2050), 2000);
+		assert(chunks.every(chunk => chunk.length <= 2000), `splitAnnouncementText exceeded the requested character limit.`);
+
+		const store = createPendingSessionStore({ maxEntries: 10, ttlMs: 60_000 });
+		for (let i = 0; i < 15; i += 1) {
+			store.set(`k-${i}`, { i });
+		}
+		assert(store.size === 10 && !store.has(`k-0`) && store.has(`k-14`), `PendingSessionStore should evict oldest entries beyond maxEntries.`);
+		store.clear();
+	});
+}
+
+module.exports = { runSecurityReliabilityTests };

@@ -1,8 +1,7 @@
 // Reaction remove event.
 //
-// Reaction-role panels can remove roles when users remove a reaction. Rules
-// verification intentionally only grants on add, so this route stays feature
-// aware instead of blindly reversing every reaction action.
+// Reaction-role panels and rules verification both reverse their assigned roles
+// when a user removes their reaction, while setup reactions adjust draft emojis.
 const { Events } = require(`discord.js`);
 const { handleReactionRoleReaction } = require(`../utils/reactionRoles.js`);
 const { handleRulesVerificationReaction } = require(`../utils/rulesVerification.js`);
@@ -18,6 +17,9 @@ module.exports = {
 
 	async execute(reaction, user) {
 		try {
+			if (user?.partial) {
+				await user.fetch().catch(() => null);
+			}
 			const reactionCommand = getReactionCommand(reaction.client);
 
 			if (await reactionCommand.handleSetupReaction(reaction, user, false)) {

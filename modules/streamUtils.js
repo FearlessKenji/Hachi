@@ -86,7 +86,7 @@ async function loadState() {
 		Channels.findAll({ raw: true }),
 	]);
 	const validChannels = channels.filter(
-		c => c.channelName && /^[a-z0-9_]+$/.test(c.channelName),
+		c => c.channelName && /^[a-z0-9_-]+$/u.test(c.channelName),
 	);
 
 	return {
@@ -179,21 +179,23 @@ function comparableLiveEmbed(embed) {
 }
 
 async function syncMessage({ discordChannel, messageId, shouldEdit, content, embed, allowedRoleId, onSend }) {
-	const existingMessage = await fetchMessage(discordChannel, messageId);
 	// Provider text can contain Discord mention syntax. Only the configured
 	// notification role may ping when an alert is sent or refreshed.
 	const allowedMentions = { parse: [], roles: allowedRoleId ? [allowedRoleId] : [] };
 
-	if (existingMessage && shouldEdit) {
-		// Keep the one-minute provider poll accurate without a Discord write when
-		// title, viewer count, category, role, and other visible fields are unchanged.
-		const sameContent = existingMessage.content === content;
-		const sameEmbed = JSON.stringify(comparableLiveEmbed(existingMessage.embeds?.[0])) ===
-			JSON.stringify(comparableLiveEmbed(embed));
-		if (!sameContent || !sameEmbed) {
-			await existingMessage.edit({ content, embeds: [embed], allowedMentions });
+	if (shouldEdit && messageId) {
+		const existingMessage = await fetchMessage(discordChannel, messageId);
+		if (existingMessage) {
+			// Keep the one-minute provider poll accurate without a Discord write when
+			// title, viewer count, category, role, and other visible fields are unchanged.
+			const sameContent = existingMessage.content === content;
+			const sameEmbed = JSON.stringify(comparableLiveEmbed(existingMessage.embeds?.[0])) ===
+				JSON.stringify(comparableLiveEmbed(embed));
+			if (!sameContent || !sameEmbed) {
+				await existingMessage.edit({ content, embeds: [embed], allowedMentions });
+			}
+			return existingMessage;
 		}
-		return existingMessage;
 	}
 
 	const message = await discordChannel.send({ content, embeds: [embed], allowedMentions });
@@ -221,6 +223,18 @@ function streamViewerCount(value) {
 	return Number.isSafeInteger(count) && count >= 0 ? count : 0;
 }
 
+function safeHttpUrl(value) {
+	if (typeof value !== `string` || !value.trim()) {
+		return null;
+	}
+	try {
+		const parsed = new URL(value.trim());
+		return parsed.protocol === `http:` || parsed.protocol === `https:` ? parsed.toString() : null;
+	} catch {
+		return null;
+	}
+}
+
 function liveEmbed({
 	provider,
 	color,
@@ -235,10 +249,11 @@ function liveEmbed({
 	startedAt,
 	discordInline = false,
 }) {
+	const safeDiscordUrl = safeHttpUrl(discordUrl);
 	const fields = [
 		{
 			name: `Playing`,
-			value: category,
+			value: String(category || `No Category`).slice(0, 1024),
 			inline: true,
 		},
 		{
@@ -252,28 +267,30 @@ function liveEmbed({
 		},
 	];
 
-	if (discordUrl) {
+	if (safeDiscordUrl) {
 		fields.push({
 			name: `Discord Server`,
-			value: `[Join here](${discordUrl})`,
+			value: `[Join here](${safeDiscordUrl})`,
 			inline: discordInline,
 		});
 	}
 
 	const embed = new EmbedBuilder()
-		.setTitle(`${name} is now live`)
-		.setDescription(title)
+		.setTitle(`${String(name || `Streamer`).slice(0, 220)} is now live`)
+		.setDescription(String(title || `Live now`).slice(0, 4096))
 		.setURL(url)
 		.setColor(color)
 		.setFields(fields)
 		.setFooter({ text: liveFooter(startedAt) });
 
-	if (thumbnail) {
-		embed.setThumbnail(thumbnail);
+	const safeThumb = safeHttpUrl(thumbnail);
+	if (safeThumb) {
+		embed.setThumbnail(safeThumb);
 	}
 
-	if (image) {
-		embed.setImage(image);
+	const safeImg = safeHttpUrl(image);
+	if (safeImg) {
+		embed.setImage(safeImg);
 	}
 
 	return embed;

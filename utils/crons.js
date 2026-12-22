@@ -12,12 +12,16 @@ const { getAuthTokens } = require(`../auth/authTokens.js`);
 const { runProviderPoll } = require(`../modules/streamPollSupervisor.js`);
 const { checkBirthdays, runBirthdayMaintenance } = require(`./birthdays.js`);
 const { syncAllTwitchRoles } = require(`../modules/twitchRoles.js`);
+const { pruneOldEventMessages } = require(`../modules/twitchRoleEventSub.js`);
 const { syncAllLinkBlockRules } = require(`./linkBlocking.js`);
 const { cleanupClosedTickets } = require(`./modmail.js`);
+const { deleteExpiredLeftServers } = require(`./serverLifecycle.js`);
+const { pruneOldRaidEvidence } = require(`./raidProtection.js`);
 const { error } = require(`./writeLog.js`);
 
 const BIRTHDAY_MAINTENANCE_CRON = `7 * * * *`;
 const MODMAIL_CLEANUP_CRON = `17 * * * *`;
+const HOUSEKEEPING_CRON = `27 * * * *`;
 
 function logCronFailure(jobName) {
 	return failure => error(`${jobName} cron job failed.`, failure, {
@@ -116,9 +120,34 @@ module.exports = (client) => {
 			errorHandler: logCronFailure(`Modmail cleanup`),
 		}),
 
+		// Run expired-server deletion, raid evidence retention, and EventSub dedup
+		// pruning continuously so long-running PM2 installs do not depend on restarts.
+		Housekeeping: CronJob.from({
+			cronTime: HOUSEKEEPING_CRON,
+			onTick: async () => {
+				const tasks = [
+					[`expired server cleanup`, deleteExpiredLeftServers()],
+					[`raid evidence retention`, pruneOldRaidEvidence()],
+					[`Twitch EventSub dedup pruning`, pruneOldEventMessages()],
+				];
+				const settled = await Promise.allSettled(tasks.map(([, promise]) => promise));
+				for (let index = 0; index < settled.length; index += 1) {
+					if (settled[index].status === `rejected`) {
+						error(`Housekeeping task failed (${tasks[index][0]}).`, settled[index].reason, { module: `cron` });
+					}
+				}
+			},
+			waitForCompletion: true,
+			errorHandler: logCronFailure(`Housekeeping`),
+		}),
+
 		Status: CronJob.from({
 			cronTime: config.statusCron,
 			onTick: () => {
+				if (!client.user) {
+					return;
+				}
+
 				let totalMembers = 0;
 				client.guilds.cache.forEach(guild => totalMembers += guild.memberCount);
 
@@ -126,7 +155,7 @@ module.exports = (client) => {
 					{ type: ActivityType.Watching, name: `${client.guilds.cache.size} servers` },
 					{ type: ActivityType.Watching, name: `${totalMembers} servants` },
 					{ type: ActivityType.Playing, name: `Sid Meier's Civilization V` },
-					{ type: ActivityType.Playing, name: `Grand Theft Auto Auto VI` },
+					{ type: ActivityType.Playing, name: `Grand Theft Auto VI` },
 					{ type: ActivityType.Playing, name: `Final Fantasy X` },
 					{ type: ActivityType.Playing, name: `Rocket League` },
 					{ type: ActivityType.Playing, name: `hackmud` },
@@ -147,12 +176,20 @@ module.exports = (client) => {
 		Auth: CronJob.from({
 			cronTime: config.authCron,
 			onTick: async () => {
-				await Promise.all([
-					updateTwitch(),
-					updateKick(),
-					syncAllTwitchRoles(client),
-					syncAllLinkBlockRules(client),
-				]);
+				// Use allSettled so one task failure never releases waitForCompletion early
+				// while sibling tasks are still writing to SQLite.
+				const tasks = [
+					[`Twitch token refresh`, updateTwitch()],
+					[`Kick token refresh`, updateKick()],
+					[`Twitch role sync`, syncAllTwitchRoles(client)],
+					[`Link block sync`, syncAllLinkBlockRules(client)],
+				];
+				const settled = await Promise.allSettled(tasks.map(([, promise]) => promise));
+				for (let index = 0; index < settled.length; index += 1) {
+					if (settled[index].status === `rejected`) {
+						error(`Auth cron task failed (${tasks[index][0]}).`, settled[index].reason, { module: `cron` });
+					}
+				}
 			},
 			waitForCompletion: true,
 			errorHandler: logCronFailure(`Auth`),

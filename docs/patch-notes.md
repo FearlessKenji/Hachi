@@ -4,7 +4,29 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
-# Unreleased
+# v3.15.0 - 2026-12-22
+
+### Link Fixing
+
+- Added `/links whitelist` (Manage Server) so server staff can exempt specific URLs/paths, channels, users, or roles from automatic link fixing.
+- Automatic link fixing now leaves spoilered links (`||...||`) untouched, and Instagram-to-KKInstagram rewriting skips bare profile links (`instagram.com/<username>`) by default while continuing to fix posts, reels, stories, and share links.
+
+### Raid Protection
+
+- Quarantine roles can no longer be set to roles with elevated or `Administrator` permissions, and selecting or manually assigning quarantine requires `Manage Roles` and standard role hierarchy.
+- Server owners can now configure **Admin Policy** in `/raid setup`, including optional per-server break-glass responders (role and/or up to 10 users) authorized to quarantine compromised Administrators by stripping removable roles below Hachi (leaving roles untouched if an unremovable Administrator role remains), and an automated staff-spam policy that defaults to **Alert only**.
+- Raid alert embeds now include a **Containment Warnings** section when automated actions fail (such as role-hierarchy blocks or unremovable Administrator roles) so moderators know manual action is needed.
+- `/raid drill` now posts the blue **Raid Drill Alert** dry-run embed instead of the red live-incident alert.
+- Additional spam messages and joins arriving during an active incident cooldown window are now handled as part of the active incident instead of being skipped.
+
+### Birthdays & Reaction Roles
+
+- Configuring or toggling the self-assignable Day of Birthday role now requires `Manage Roles` (for setup), role hierarchy, and a role without elevated permissions; rapid birthday remove/set changes are rate-limited to prevent role-ping spam.
+- Multi-message reaction-role panels now split at 20 roles per message to match Discord's per-message reaction limit, and renamed custom emojis keep working on existing panels.
+
+### Reliability
+
+- Hyphenated Kick channel names are now preserved across stream lookups, Twitch EventSub recovers cleanly from session reconnects and missed keepalives, bulk-deleted managed panels are repaired or cleaned up automatically, and failed Modmail close/reopen updates restore prior channel permissions safely.
 
 # v3.14.1 - 2026-12-17
 

@@ -58,5 +58,11 @@ module.exports = (sequelize, DataTypes) => {
 		},
 	}, {
 		timestamps: false,
+		indexes: [
+			{
+				fields: [`broadcasterTwitchUserId`],
+				name: `twitchRoleConfigsBroadcaster`,
+			},
+		],
 	});
 };

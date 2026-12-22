@@ -69,6 +69,19 @@ module.exports = (sequelize, DataTypes) => {
 			allowNull: false,
 			defaultValue: 60,
 		},
+		breakGlassRoleId: {
+			type: DataTypes.STRING,
+			allowNull: true,
+		},
+		breakGlassUserIds: {
+			type: DataTypes.TEXT,
+			allowNull: true,
+		},
+		staffSpamAction: {
+			type: DataTypes.STRING,
+			allowNull: false,
+			defaultValue: `alert_only`,
+		},
 	}, {
 		timestamps: false,
 	});

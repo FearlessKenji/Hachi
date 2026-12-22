@@ -4,6 +4,7 @@
 // keep connected broadcaster state fresher when the provider connection is live.
 const WebSocket = require(`ws`);
 const { URL } = require(`node:url`);
+const { Op } = require(`sequelize`);
 const { TwitchRoleConfigs, TwitchRoleEventMessages } = require(`../database/dbObjects.js`);
 const {
 	applyTwitchRoleEvent,
@@ -15,10 +16,22 @@ const EVENTSUB_WEBSOCKET_URL = `wss://eventsub.wss.twitch.tv/ws`;
 const EVENTSUB_WEBSOCKET_HOST = `eventsub.wss.twitch.tv`;
 const EVENTSUB_WEBSOCKET_PATHS = new Set([`/`, `/ws`]);
 const RECONNECT_DELAY_MS = 15000;
+const KEEPALIVE_GRACE_MS = 5000;
+const DEFAULT_KEEPALIVE_TIMEOUT_MS = 30000;
+const EVENT_MESSAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const SUBSCRIPTION_TYPES = [
 	{ roleType: `vip`, shouldHave: true, type: `channel.vip.add` },
 	{ roleType: `vip`, shouldHave: false, type: `channel.vip.remove` },
 ];
+
+async function pruneOldEventMessages(now = Date.now()) {
+	const cutoff = new Date(now - EVENT_MESSAGE_RETENTION_MS);
+	return TwitchRoleEventMessages.destroy({
+		where: {
+			receivedAt: { [Op.lt]: cutoff },
+		},
+	});
+}
 
 let activeService = null;
 
@@ -98,7 +111,11 @@ function getEventSubWebSocketUrlRejectionReason(rawUrl) {
 
 function createService(client) {
 	let socket = null;
+	let replacingSocket = null;
 	let reconnectTimer = null;
+	let keepaliveTimer = null;
+	let keepaliveTimeoutMs = DEFAULT_KEEPALIVE_TIMEOUT_MS;
+	let connectingPromise = null;
 	let pausedForNoConfigs = false;
 	let stopped = false;
 	const activeTasks = new Set();
@@ -120,6 +137,36 @@ function createService(client) {
 		}
 	}
 
+	function clearKeepaliveTimer() {
+		if (keepaliveTimer) {
+			clearTimeout(keepaliveTimer);
+			keepaliveTimer = null;
+		}
+	}
+
+	function resetKeepaliveTimer(ws) {
+		clearKeepaliveTimer();
+		if (stopped || socket !== ws) {
+			return;
+		}
+
+		// Twitch closes or drops silent EventSub sockets after keepalive_timeout_seconds.
+		// Reconnect proactively if neither keepalive nor notification arrives in time.
+		keepaliveTimer = setTimeout(() => {
+			keepaliveTimer = null;
+			if (stopped || socket !== ws) {
+				return;
+			}
+			warn(`Twitch role EventSub keepalive timed out after ${keepaliveTimeoutMs} ms; reconnecting.`);
+			try {
+				ws.terminate?.();
+			} catch {
+				ws.close(1000, `Keepalive timeout`);
+			}
+		}, keepaliveTimeoutMs + KEEPALIVE_GRACE_MS);
+		keepaliveTimer.unref?.();
+	}
+
 	function scheduleReconnect() {
 		if (stopped || reconnectTimer) {
 			return;
@@ -129,6 +176,7 @@ function createService(client) {
 			reconnectTimer = null;
 			trackTask(connectWhenConfigured());
 		}, RECONNECT_DELAY_MS);
+		reconnectTimer.unref?.();
 	}
 
 	async function getBroadcasterConfigs() {
@@ -243,16 +291,27 @@ function createService(client) {
 		}
 
 		const messageType = message.metadata?.message_type;
+		resetKeepaliveTimer(ws);
 
 		if (messageType === `session_welcome`) {
-			const previousSocket = socket !== ws ? socket : null;
+			const timeoutSeconds = Number(message.payload?.session?.keepalive_timeout_seconds);
+			if (Number.isFinite(timeoutSeconds) && timeoutSeconds > 0) {
+				keepaliveTimeoutMs = timeoutSeconds * 1000;
+				resetKeepaliveTimer(ws);
+			}
+
+			// Close the superseded socket only after Twitch confirms the replacement session.
+			const previousSocket = replacingSocket && replacingSocket !== ws ? replacingSocket : null;
+			const isReconnectSwap = Boolean(previousSocket);
+			replacingSocket = null;
 			const sessionId = message.payload?.session?.id;
 
 			if (previousSocket && previousSocket.readyState === WebSocket.OPEN) {
 				previousSocket.close(1000, `EventSub session replaced`);
 			}
 
-			if (sessionId) {
+			// Twitch preserves existing subscriptions across session_reconnect handoffs.
+			if (sessionId && !isReconnectSwap) {
 				const subscribed = await subscribeSession(sessionId);
 
 				if (!subscribed && socket === ws && ws.readyState === WebSocket.OPEN) {
@@ -263,7 +322,7 @@ function createService(client) {
 			const reconnectUrl = message.payload?.session?.reconnect_url;
 
 			if (reconnectUrl) {
-				connect(reconnectUrl);
+				connect(reconnectUrl, { isReconnect: true });
 			}
 		} else if (messageType === `notification`) {
 			await handleNotification(message);
@@ -272,7 +331,7 @@ function createService(client) {
 		}
 	}
 
-	function connect(url) {
+	function connect(url, { isReconnect = false } = {}) {
 		if (stopped) {
 			return;
 		}
@@ -283,17 +342,28 @@ function createService(client) {
 			// Reconnect URLs can include sensitive query strings, so log only the
 			// validation failure category instead of the raw URL Twitch provided.
 			warn(`Rejected untrusted Twitch EventSub WebSocket URL: ${getEventSubWebSocketUrlRejectionReason(url)}.`);
+			if (socket && socket.readyState === WebSocket.OPEN) {
+				socket.close(1000, `Rejected EventSub reconnect URL`);
+			}
 			scheduleReconnect();
 			return;
 		}
 
 		clearReconnectTimer();
 
+		const priorSocket = socket;
+		if (isReconnect && priorSocket && priorSocket.readyState === WebSocket.OPEN) {
+			replacingSocket = priorSocket;
+		} else if (priorSocket && priorSocket.readyState !== WebSocket.CLOSED) {
+			priorSocket.close(1000, `Replacing EventSub socket`);
+		}
+
 		const ws = new WebSocket(trustedUrl);
 		socket = ws;
 
 		ws.on(`open`, () => {
 			info(`Twitch role EventSub WebSocket connected.`);
+			resetKeepaliveTimer(ws);
 		});
 
 		ws.on(`message`, raw => {
@@ -304,7 +374,11 @@ function createService(client) {
 		});
 
 		ws.on(`close`, () => {
+			if (replacingSocket === ws) {
+				replacingSocket = null;
+			}
 			if (socket === ws && !stopped) {
+				clearKeepaliveTimer();
 				if (pausedForNoConfigs) {
 					socket = null;
 					return;
@@ -325,31 +399,48 @@ function createService(client) {
 			return;
 		}
 
-		try {
-			const configs = await getBroadcasterConfigs();
-
-			if (!configs.length) {
-				pausedForNoConfigs = true;
-				info(`Twitch role EventSub paused; no broadcaster role mappings configured.`);
-				return;
-			}
-
-			pausedForNoConfigs = false;
-			connect(EVENTSUB_WEBSOCKET_URL);
-		} catch (err) {
-			error(`Failed to prepare Twitch role EventSub connection:`, err);
-			scheduleReconnect();
+		if (connectingPromise) {
+			return connectingPromise;
 		}
+
+		connectingPromise = (async () => {
+			try {
+				const configs = await getBroadcasterConfigs();
+
+				if (!configs.length) {
+					pausedForNoConfigs = true;
+					info(`Twitch role EventSub paused; no broadcaster role mappings configured.`);
+					return;
+				}
+
+				pausedForNoConfigs = false;
+				connect(EVENTSUB_WEBSOCKET_URL);
+			} catch (err) {
+				error(`Failed to prepare Twitch role EventSub connection:`, err);
+				scheduleReconnect();
+			}
+		})().finally(() => {
+			connectingPromise = null;
+		});
+
+		return connectingPromise;
 	}
 
 	function start() {
 		stopped = false;
+		trackTask(pruneOldEventMessages().catch(err => warn(`Failed to prune old Twitch EventSub dedup rows: ${err.message}`)));
 		trackTask(connectWhenConfigured());
 	}
 
 	function stop() {
 		stopped = true;
 		clearReconnectTimer();
+		clearKeepaliveTimer();
+
+		if (replacingSocket) {
+			replacingSocket.close(1000, `Hachi shutting down`);
+			replacingSocket = null;
+		}
 
 		if (socket) {
 			socket.close(1000, `Hachi shutting down`);
@@ -362,7 +453,13 @@ function createService(client) {
 
 	function restart() {
 		clearReconnectTimer();
+		clearKeepaliveTimer();
 		pausedForNoConfigs = false;
+
+		if (replacingSocket) {
+			replacingSocket.close(1000, `Hachi refreshing Twitch EventSub subscriptions`);
+			replacingSocket = null;
+		}
 
 		if (socket) {
 			socket.close(1000, `Hachi refreshing Twitch EventSub subscriptions`);
@@ -404,6 +501,7 @@ function stopTwitchRoleEventSub() {
 module.exports = {
 	getEventSubWebSocketUrlRejectionReason,
 	normalizeEventSubWebSocketUrl,
+	pruneOldEventMessages,
 	startTwitchRoleEventSub,
 	stopTwitchRoleEventSub,
 };

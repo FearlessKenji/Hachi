@@ -211,7 +211,8 @@ module.exports = {
 			option
 				.setName(`title`)
 				.setDescription(`What is the timestamp for?`)
-				.setRequired(true),
+				.setRequired(true)
+				.setMaxLength(256),
 		)
 		.addStringOption(option =>
 			option

@@ -30,10 +30,20 @@ const {
 } = require(`./streamUtils.js`);
 const kickClientId = process.env.kickClientId;
 const provider = `Kick`;
+const MAX_WARNING_ENTRIES = 200;
+const HARD_VOD_RETRY_CUTOFF_MS = 24 * 60 * 60 * 1000;
 const unavailableChannelWarnings = new Set();
 const unavailableReplayChannels = new Set();
 let pendingReplayWork = null;
 let lastReplayRowId = 0;
+
+function addBoundedWarning(set, key) {
+	set.delete(key);
+	set.add(key);
+	if (set.size > MAX_WARNING_ENTRIES) {
+		set.delete(set.values().next().value);
+	}
+}
 
 async function observeKickName(chan, streamInfo, savedIdentity) {
 	const observedUserId = normalizeBroadcasterId(streamInfo?.broadcaster_user_id);
@@ -208,10 +218,17 @@ async function processPendingKickVods(client, channelsById) {
 					// Network and permission failures remain retryable.
 				}
 			}
+			const endedAgeMs = Date.now() - new Date(pending.endedAt).getTime();
+			const hardExpired = Number.isFinite(endedAgeMs) && endedAgeMs >= HARD_VOD_RETRY_CUTOFF_MS;
+
 			if (!discordChannel) {
+				if (hardExpired) {
+					await pending.destroy();
+					return;
+				}
 				if (!unavailableReplayChannels.has(pending.discordChannelId)) {
 					warn(`Kick replay update cannot find Discord channel ${pending.discordChannelId}.`);
-					unavailableReplayChannels.add(pending.discordChannelId);
+					addBoundedWarning(unavailableReplayChannels, pending.discordChannelId);
 				}
 				return;
 			}
@@ -227,7 +244,11 @@ async function processPendingKickVods(client, channelsById) {
 			const currentName = channelsById.get(normalizeBroadcasterId(pending.providerUserId))?.slug;
 			const slug = currentName || pending.providerName;
 			if (!slug) {
-				// No provider response means there is no evidence to apply the cutoff.
+				if (hardExpired) {
+					const embed = offlineEmbed({ provider, existingEmbed: message.embeds[0], vodUnavailable: true });
+					await message.edit({ content: `The Kick stream has ended.`, embeds: [embed] });
+					await pending.destroy();
+				}
 				return;
 			}
 			// Several guilds can announce the same stream; share one replay lookup
@@ -240,7 +261,12 @@ async function processPendingKickVods(client, channelsById) {
 			}
 			const vod = await replayLookups.get(lookupKey);
 			if (vod?.retryable) {
-				// A failed request cannot establish that no replay was published.
+				// Bound permanent WAF/404 blocks so stalled rows cannot starve newer replays forever.
+				if (hardExpired) {
+					const embed = offlineEmbed({ provider, existingEmbed: message.embeds[0], vodUnavailable: true });
+					await message.edit({ content: `The Kick stream has ended.`, embeds: [embed] });
+					await pending.destroy();
+				}
 				return;
 			}
 			if (!vod?.url) {

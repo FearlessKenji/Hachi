@@ -56,7 +56,8 @@ async function queueEndedTwitchMessage(chan, server, guild, client, twitchUser, 
 		const existingMessage = discordChannel.messages.cache.get(chan.twitchMessageId) ||
 			await discordChannel.messages.fetch(chan.twitchMessageId);
 		const existingEmbed = existingMessage.embeds[0];
-		if (hasCompletedTwitchVod(existingMessage)) {
+		const replayField = existingEmbed?.fields?.find(field => field.name === provider)?.value;
+		if (hasCompletedTwitchVod(existingMessage) || replayField === `No VoD available`) {
 			await Channels.update({ twitchStreamId: null }, { where: { id: chan.id } });
 			return;
 		}
@@ -129,6 +130,9 @@ async function processPendingTwitchVod(pending, client, twitchAuthToken, vodLook
 			return;
 		}
 
+		const endedAgeMs = Date.now() - new Date(pending.endedAt).getTime();
+		const hardExpired = Number.isFinite(endedAgeMs) && endedAgeMs >= 24 * 60 * 60 * 1000;
+
 		const userId = pending.providerUserId ||
 			(await twitchChannel.getChannel(
 				pending.providerName,
@@ -136,7 +140,10 @@ async function processPendingTwitchVod(pending, client, twitchAuthToken, vodLook
 				twitchAuthToken,
 			))?.id;
 		if (!userId || !pending.streamId) {
-			// Without a stable stream lookup, absence cannot be confirmed.
+			// Retire permanently unresolvable replay rows after 24 hours so they cannot clog the queue.
+			if (hardExpired) {
+				await finishUnavailableTwitchVod(pending, existingMessage);
+			}
 			return;
 		}
 
@@ -153,6 +160,9 @@ async function processPendingTwitchVod(pending, client, twitchAuthToken, vodLook
 		}
 		const vod = await vodLookups.get(vodKey);
 		if (vod?.retryable) {
+			if (hardExpired) {
+				await finishUnavailableTwitchVod(pending, existingMessage);
+			}
 			return;
 		}
 		if (!vod?.url) {

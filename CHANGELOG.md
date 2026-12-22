@@ -2,7 +2,33 @@
 
 Notable changes to Hachi are documented here.
 
-## Unreleased
+## v3.15.0 - 2026-12-22
+
+### Added
+
+- Added `/links whitelist` (`url`, `channel`, `user`, `role`, `list`) backed by `linkFixWhitelists` so server managers can exempt specific URLs/paths, channels, users, or roles from automatic link fixing.
+- Added Server-Owner-only **Admin Policy** controls in `/raid setup` (`breakGlassRoleId`, `breakGlassUserIds`, and `staffSpamAction`, defaulting to `alert_only`) for safe containment of compromised Administrator accounts, aborting lower-role stripping when an unremovable Administrator role remains and surfacing containment failures in raid alert embeds.
+- Added `events/messageBulkDelete.js`, scheduled housekeeping in `utils/crons.js` (expired server cleanup, raid evidence retention, EventSub dedup pruning), and a bounded TTL `utils/pendingSessions.js` store.
+- Added focused security and reliability regression tests in `scripts/securityReliabilityTests.js`.
+
+### Changed
+
+- Updated the project version to `3.15.0`.
+- Removed the redundant `sqlite3` dependency and routed both encrypted and plaintext Sequelize runtimes plus smoke tests through `better-sqlite3-multiple-ciphers` and `database/sqlcipherSqlite3.js`.
+
+### Security
+
+- Enforced `Manage Roles`, hierarchy, and non-elevated permission checks when configuring or assigning raid quarantine roles and self-assignable birthday ping roles.
+- Enforced 12-byte IV and 16-byte AES-256-GCM auth-tag lengths in `config/secretEncryption.js`, fixed atomic/exclusive key-file creation without chmodding arbitrary parent directories, fixed `redactSecretText` for spaced JSON and `Authorization` headers, and wired secret redaction into `utils/writeLog.js` and command deployment scripts.
+- Strengthened database backup key fingerprints in `database/dbEncryption.js` to `scrypt` (preserving legacy `sha256` verification), switched SQLCipher key binding to native `db.key(Buffer)`/`db.rekey(Buffer)`, and made database replacement atomic.
+- Capped concurrent `/twitch verify` device-code polling per user with cooldown/abort support, bounded raid attachment archiving (timeout, streaming size cap, incident/global disk budgets, and 30-day retention), rate-limited immediate birthday announcement triggers, and URL-encoded Twitch/Kick API parameters.
+
+### Fixed
+
+- Enabled SQLite WAL mode, cached the runtime database key, lowered synchronous `SqlcipherDatabase` busy timeout to avoid 5-second event-loop self-deadlocks, bound `undefined` as `null`, and unified `database/dbToolConnection.js` onto `better-sqlite3-multiple-ciphers`.
+- Fixed `database/dbAudit.js` `--force` unique-index deduplication, eliminated duplicate index creation on safe migrations, preserved `UNIQUE` constraints on `channels.twitchMessageId`/`kickMessageId`, checked `PRAGMA foreign_key_check` before commit, failed loudly on startup SQLite corruption, and added missing lookup/foreign-key indexes.
+- Serialized per-guild Twitch broadcaster token refreshes with `config.reload()`, fixed EventSub `session_reconnect` socket replacement and `session_keepalive` timeout handling, prevented unhandled watchdog rejections in `streamPollSupervisor.js` and `streamNameMonitor.js`, allowed hyphenated Kick slugs in `loadState()`, added bounded HTTP `429` retry handling, and capped persistent `PendingStreamVods` retry loops at 24 hours.
+- Registered Discord `Events.Error`/`ShardError` listeners, enabled `Partials.GuildMember`, added Windows PM2 `shutdown_with_message` IPC handling, routed `UserSelectMenu` interactions and expired autocomplete responses cleanly, fixed `/raid drill` dry-run blue embed, fixed raid cooldown evasion during active incidents, fixed Modmail overwrite rollback snapshots and uncached opener handling, capped reaction-role panels at Discord's 20-reaction limit with custom-emoji ID fallback, skipped bare Instagram profile URLs and spoilered links during link fixing, and avoided SQLite queries on messages without URLs.
 
 ## v3.14.1 - 2026-12-17
 

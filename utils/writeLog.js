@@ -3,6 +3,7 @@
 // Bot code uses these wrappers instead of console.* so logs land in predictable
 // files that HachiGen can read and trim.
 const { dateToString } = require(`./dateToString.js`);
+const { redactSecretText } = require(`../config/secretEncryption.js`);
 const path = require(`node:path`);
 const fs = require(`node:fs`);
 const tar = require(`tar`);
@@ -24,6 +25,8 @@ let currentLogLevel = LOG_LEVELS.INFO;
 let cleanupInterval = null;
 let cleanupPromise = null;
 let crashHandlersInitialized = false;
+let handlingUncaughtException = false;
+let ensuredFolderPath = null;
 
 function getDateFolder() {
 	const date = new Date().toISOString().split(`T`)[0];
@@ -43,8 +46,15 @@ function getLogPaths() {
 	};
 }
 
-function ensureLogs() {
-	const { folder, raw, structured, structuredPretty, crash } = getLogPaths();
+function ensureLogs(paths = getLogPaths()) {
+	const { folder, raw, structured, structuredPretty, crash } = paths;
+
+	// Avoid 6 synchronous existsSync syscalls on every log line while still
+	// creating the directory cleanly across UTC midnight rollovers or test resets.
+	if (ensuredFolderPath === folder && fs.existsSync(folder)) {
+		return paths;
+	}
+
 	let createdDateFolder = false;
 
 	if (!fs.existsSync(baseLogsFolder)) {
@@ -57,39 +67,62 @@ function ensureLogs() {
 	}
 
 	if (!fs.existsSync(raw)) {
-		fs.writeFileSync(raw, `=== RAW LOG START ===\n`);
+		fs.writeFileSync(raw, `=== RAW LOG START ===\n`, { mode: 0o600 });
 	}
 
 	if (!fs.existsSync(structured)) {
-		fs.writeFileSync(structured, ``);
+		fs.writeFileSync(structured, ``, { mode: 0o600 });
 	}
 
 	if (!fs.existsSync(structuredPretty)) {
-		fs.writeFileSync(structuredPretty, ``);
+		fs.writeFileSync(structuredPretty, ``, { mode: 0o600 });
 	}
 
 	if (!fs.existsSync(crash)) {
-		fs.writeFileSync(crash, `=== CRASH LOG START ===\n`);
+		fs.writeFileSync(crash, `=== CRASH LOG START ===\n`, { mode: 0o600 });
 	}
+
+	ensuredFolderPath = folder;
 
 	if (createdDateFolder) {
 		runLogCleanup();
 	}
+
+	return paths;
+}
+
+function safeJsonStringify(value, space = 0) {
+	const seen = new WeakSet();
+	return JSON.stringify(value, (_key, item) => {
+		if (typeof item === `bigint`) {
+			return item.toString();
+		}
+		if (typeof item === `string`) {
+			return redactSecretText(item);
+		}
+		if (item && typeof item === `object`) {
+			if (seen.has(item)) {
+				return `[circular]`;
+			}
+			seen.add(item);
+		}
+		return item;
+	}, space);
 }
 
 function safeStringify(value) {
 	if (typeof value === `string`) {
-		return value;
+		return redactSecretText(value);
 	}
 
 	if (value instanceof Error) {
-		return value.message || value.name;
+		return redactSecretText(value.message || value.name);
 	}
 
 	try {
-		return JSON.stringify(value);
+		return safeJsonStringify(value);
 	} catch {
-		return String(value);
+		return redactSecretText(String(value));
 	}
 }
 
@@ -213,20 +246,27 @@ function simplifyErrorMessage(message) {
 	return humanMessage || message;
 }
 
-function cleanError(err) {
+function cleanError(err, seen = new WeakSet()) {
 	if (!err) {
 		return null;
 	}
 
+	if (typeof err === `object`) {
+		if (seen.has(err)) {
+			return { name: `Error`, message: `[circular]`, file: `unknown`, stack: null, cause: null };
+		}
+		seen.add(err);
+	}
+
 	const cause = err.cause instanceof Error ?
-		cleanError(err.cause) :
+		cleanError(err.cause, seen) :
 		err.cause ? safeStringify(err.cause) : null;
 
 	return {
 		name: err.name || `Error`,
-		message: err.message || String(err),
+		message: redactSecretText(err.message || String(err)),
 		file: getErrorFile(err),
-		stack: err.stack || null,
+		stack: err.stack ? redactSecretText(err.stack) : null,
 		cause,
 	};
 }
@@ -290,14 +330,14 @@ function formatRawLog({ timestamp, level, moduleName, message, err, meta }) {
 	}
 
 	if (err) {
-		rawText += `\nerror: ${err.message || String(err)}`;
+		rawText += `\nerror: ${redactSecretText(err.message || String(err))}`;
 
 		if (err.cause) {
 			rawText += `\ncause: ${safeStringify(err.cause)}`;
 		}
 
 		if (err.stack) {
-			rawText += `\n${err.stack}`;
+			rawText += `\n${redactSecretText(err.stack)}`;
 		}
 	}
 
@@ -321,7 +361,7 @@ function formatConsoleLog({ timestamp, level, moduleName, message, err, meta }) 
 
 	if (err) {
 		const name = err.name || `Error`;
-		const summary = simplifyErrorMessage(err.message || String(err));
+		const summary = redactSecretText(simplifyErrorMessage(err.message || String(err)));
 		const location = getErrorLocation(err);
 		const locationText = location ? ` (${location})` : ``;
 
@@ -336,27 +376,25 @@ function formatConsoleLog({ timestamp, level, moduleName, message, err, meta }) 
 }
 
 function writeStructuredLog(structuredPath, entry) {
-	fs.appendFileSync(structuredPath, `${JSON.stringify(entry)}\n`);
+	fs.appendFileSync(structuredPath, `${safeJsonStringify(entry)}\n`);
 }
 
 function writePrettyStructuredLog(structuredPrettyPath, entry) {
-	fs.appendFileSync(structuredPrettyPath, `${JSON.stringify(entry, null, 2)}\n`);
+	fs.appendFileSync(structuredPrettyPath, `${safeJsonStringify(entry, 2)}\n`);
 }
 
 function writeCrashDump(type, err) {
 	// Crash paths use synchronous writes because an uncaught exception can end
 	// the process before an asynchronous logger flushes its last entry.
 	try {
-		ensureLogs();
-
-		const { crash } = getLogPaths();
+		const { crash } = ensureLogs();
 		const timestamp = dateToString(Date.now());
 		const normalizedError = toError(err);
 		const crashText = [
 			``,
 			`[CRASH] [${type}] [${timestamp}]`,
-			`Message: ${normalizedError?.message || safeStringify(err)}`,
-			normalizedError?.stack ? `Stack:\n${normalizedError.stack}` : null,
+			`Message: ${redactSecretText(normalizedError?.message || safeStringify(err))}`,
+			normalizedError?.stack ? `Stack:\n${redactSecretText(normalizedError.stack)}` : null,
 			normalizedError?.cause ? `Cause:\n${safeStringify(normalizedError.cause)}` : null,
 			``,
 		].filter(line => line !== null).join(`\n`);
@@ -456,12 +494,15 @@ async function cleanupOldLogs() {
 			`${entry.name}.tar.gz`,
 		);
 
-		if (!fs.existsSync(archivePath)) {
-			const compressed = await compressFolderToTarGz(folderPath, archivePath);
+		if (fs.existsSync(archivePath)) {
+			// Skip deleting the folder if an archive already exists so newer logs are not discarded.
+			continue;
+		}
 
-			if (!compressed) {
-				continue;
-			}
+		const compressed = await compressFolderToTarGz(folderPath, archivePath);
+
+		if (!compressed) {
+			continue;
 		}
 
 		fs.rmSync(folderPath, { recursive: true, force: true });
@@ -512,25 +553,26 @@ function startLogCleanup({ runImmediately = false } = {}) {
 	cleanupInterval = setInterval(() => {
 		runLogCleanup();
 	}, LOG_CLEANUP_INTERVAL_MS);
+	cleanupInterval.unref?.();
 
 	return cleanupInterval;
 }
 
 function stopLogCleanup() {
-	if (!cleanupInterval) {
-		return;
+	if (cleanupInterval) {
+		clearInterval(cleanupInterval);
+		cleanupInterval = null;
 	}
 
-	clearInterval(cleanupInterval);
-	cleanupInterval = null;
+	return cleanupPromise || Promise.resolve();
 }
 
 function getNumericLevel(level) {
-	return LOG_LEVELS[level?.toUpperCase?.()] ?? LOG_LEVELS.INFO;
+	return LOG_LEVELS[typeof level === `string` ? level.toUpperCase() : ``] ?? LOG_LEVELS.INFO;
 }
 
 function setLogLevel(level) {
-	const levelUpper = level.toUpperCase();
+	const levelUpper = typeof level === `string` ? level.toUpperCase() : ``;
 
 	if (!Object.prototype.hasOwnProperty.call(LOG_LEVELS, levelUpper)) {
 		throw new Error(`Unknown log level: ${level}`);
@@ -555,7 +597,7 @@ function writeLog(message, err = null, options = {}) {
 		meta = null,
 		module: moduleName = null,
 	} = normalized.options;
-	const levelUpper = level.toUpperCase();
+	const levelUpper = typeof level === `string` ? level.toUpperCase() : `INFO`;
 	const numericLevel = getNumericLevel(levelUpper);
 
 	if (numericLevel < currentLogLevel) {
@@ -581,9 +623,8 @@ function writeLog(message, err = null, options = {}) {
 	});
 
 	try {
-		ensureLogs();
-
-		const { raw, structured, structuredPretty } = getLogPaths();
+		// Capture one UTC date snapshot so writes never split across a midnight rollover.
+		const { raw, structured, structuredPretty } = ensureLogs(getLogPaths());
 
 		fs.appendFileSync(raw, rawText);
 
@@ -645,10 +686,14 @@ function initCrashHandlers() {
 	crashHandlersInitialized = true;
 
 	process.on(`uncaughtException`, (err) => {
+		if (handlingUncaughtException) {
+			return;
+		}
+		handlingUncaughtException = true;
 		writeLog(`Uncaught Exception`, err, { module: `crash-handler` });
 		writeCrashDump(`uncaughtException`, err);
 
-		setTimeout(() => process.exit(1), 100);
+		process.exit(1);
 	});
 
 	process.on(`unhandledRejection`, (reason) => {

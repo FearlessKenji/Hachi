@@ -9,11 +9,17 @@ const path = require(`path`);
 const { isEncryptedDatabaseRuntimeEnabled } = require(`./dbEncryption.js`);
 const { installSqliteConnectionCleanup } = require(`./sqliteConnectionCleanup.js`);
 
+const sqlcipherSqlite3 = require(`./sqlcipherSqlite3.js`);
 const dbPath = path.join(__dirname, `database.sqlite`);
 const encryptedRuntimeEnabled = isEncryptedDatabaseRuntimeEnabled(process.env.HACHI_DB_ENCRYPTION);
 const sequelizeOptions = {
 	host: `localhost`,
 	dialect: `sqlite`,
+	// Always route Sequelize through Hachi's better-sqlite3-multiple-ciphers
+	// adapter so both encrypted and plaintext runtimes work without sqlite3.
+	dialectModule: encryptedRuntimeEnabled ?
+		sqlcipherSqlite3 :
+		sqlcipherSqlite3.createBetterSqliteSequelizeModule({ encrypted: false }),
 	logging: false,
 	storage: dbPath,
 	// The SQLCipher adapter reports a busy writer as "database is locked" without
@@ -24,10 +30,6 @@ const sequelizeOptions = {
 		match: [/SQLITE_BUSY|database is locked/iu],
 	},
 };
-
-if (encryptedRuntimeEnabled) {
-	sequelizeOptions.dialectModule = require(`./sqlcipherSqlite3.js`);
-}
 
 const sequelize = new Sequelize(`database`, ``, ``, sequelizeOptions);
 installSqliteConnectionCleanup(sequelize);
@@ -80,6 +82,7 @@ const CommandMonitorWhitelists = require(`./models/commandMonitorWhitelists.js`)
 );
 const LinkConfigs = require(`./models/linkConfigs.js`)(sequelize, Sequelize.DataTypes);
 const LinkFixRules = require(`./models/linkFixRules.js`)(sequelize, Sequelize.DataTypes);
+const LinkFixWhitelists = require(`./models/linkFixWhitelists.js`)(sequelize, Sequelize.DataTypes);
 const LinkBlockRules = require(`./models/linkBlockRules.js`)(sequelize, Sequelize.DataTypes);
 const TwitchRoleConfigs = require(`./models/twitchRoleConfigs.js`)(
 	sequelize,
@@ -308,7 +311,14 @@ CommandMonitorWhitelists.belongsTo(Servers, {
 	onUpdate: `CASCADE`,
 });
 
-for (const LinkModel of [LinkConfigs, LinkFixRules, LinkBlockRules]) {
+Servers.hasOne(LinkConfigs, {
+	foreignKey: `guildId`, sourceKey: `guildId`, onDelete: `RESTRICT`, onUpdate: `CASCADE`,
+});
+LinkConfigs.belongsTo(Servers, {
+	foreignKey: `guildId`, targetKey: `guildId`, onDelete: `RESTRICT`, onUpdate: `CASCADE`,
+});
+
+for (const LinkModel of [LinkFixRules, LinkFixWhitelists, LinkBlockRules]) {
 	Servers.hasMany(LinkModel, {
 		foreignKey: `guildId`, sourceKey: `guildId`, onDelete: `RESTRICT`, onUpdate: `CASCADE`,
 	});
@@ -455,6 +465,7 @@ module.exports = {
 	CommandMonitorWhitelists,
 	LinkConfigs,
 	LinkFixRules,
+	LinkFixWhitelists,
 	LinkBlockRules,
 	TwitchRoleConfigs,
 	TwitchRoleLinks,

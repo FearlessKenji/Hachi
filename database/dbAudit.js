@@ -12,13 +12,14 @@ const {
 	get,
 	openToolDatabase,
 } = require(`./dbToolConnection.js`);
+const { error: logError, warn: logWarn } = require(`../utils/writeLog.js`);
 
 // dbAudit.js is the single database schema audit/migration entry point.
 // It can be run by a person from the console and by HachiGen through --json.
 // Default mode audits only; --migrate repairs safe drift; --force may drop
 // extra columns while preserving as much row data as SQLite constraints allow.
 
-const DB_PATH = path.resolve(`database`, `database.sqlite`);
+const DB_PATH = path.join(__dirname, `database.sqlite`);
 const MAX_MIGRATION_BACKUPS = 5;
 
 const EXPECTED_SCHEMA = [
@@ -97,6 +98,9 @@ const EXPECTED_SCHEMA = [
 		],
 		indexes: [
 			index(`compositeIndex`, [`channelName`, `guildId`], { unique: true }),
+			index(`channelsGuildId`, [`guildId`]),
+			index(`channelsTwitchMessageId`, [`twitchMessageId`], { unique: true }),
+			index(`channelsKickMessageId`, [`kickMessageId`], { unique: true }),
 		],
 	},
 	{
@@ -130,6 +134,7 @@ const EXPECTED_SCHEMA = [
 		indexes: [
 			index(`pendingStreamVodsMessageId`, [`messageId`], { unique: true }),
 			index(`pendingStreamVodsProviderChannel`, [`provider`, `channelId`]),
+			index(`pendingStreamVodsChannelId`, [`channelId`]),
 		],
 	},
 	{
@@ -213,6 +218,7 @@ const EXPECTED_SCHEMA = [
 			index(`birthdayUsersGuildUser`, [`guildId`, `userId`], { unique: true }),
 			index(`birthdayUsersGuildDate`, [`guildId`, `month`, `day`]),
 			index(`birthdayUsersLeftAt`, [`leftAt`]),
+			index(`birthdayUsersUserId`, [`userId`]),
 		],
 	},
 	{
@@ -264,6 +270,7 @@ const EXPECTED_SCHEMA = [
 		indexes: [
 			index(`birthdayCardsUserYear`, [`userId`, `year`], { unique: true }),
 			index(`birthdayCardsDeliveryGuildYear`, [`deliveryGuildId`, `year`]),
+			index(`birthdayCardsGuildId`, [`guildId`]),
 		],
 	},
 	{
@@ -305,6 +312,21 @@ const EXPECTED_SCHEMA = [
 		indexes: [index(`linkFixRulesGuildSource`, [`guildId`, `sourceDomain`], { unique: true })],
 	},
 	{
+		name: `linkFixWhitelists`,
+		columns: [
+			column(`id`, `INTEGER`, { autoIncrement: true, primaryKey: true }),
+			column(`guildId`, `VARCHAR(255)`, { references: `servers (guildId) ON DELETE RESTRICT ON UPDATE CASCADE` }),
+			column(`type`, `VARCHAR(255)`),
+			column(`target`, `VARCHAR(255)`),
+			column(`createdBy`, `VARCHAR(255)`, { nullable: true }),
+			column(`createdAt`, `DATETIME`),
+		],
+		indexes: [
+			index(`linkFixWhitelistsGuildTypeTarget`, [`guildId`, `type`, `target`], { unique: true }),
+			index(`linkFixWhitelistsGuildType`, [`guildId`, `type`]),
+		],
+	},
+	{
 		name: `linkBlockRules`,
 		columns: [
 			column(`id`, `INTEGER`, { autoIncrement: true, primaryKey: true }),
@@ -333,7 +355,7 @@ const EXPECTED_SCHEMA = [
 			column(`connectedAt`, `DATETIME`, { nullable: true }),
 			column(`lastSyncAt`, `DATETIME`, { nullable: true }),
 		],
-		indexes: [],
+		indexes: [index(`twitchRoleConfigsBroadcaster`, [`broadcasterTwitchUserId`])],
 	},
 	{
 		name: `twitchRoleLinks`,
@@ -360,7 +382,7 @@ const EXPECTED_SCHEMA = [
 			column(`twitchUserId`, `VARCHAR(255)`),
 			column(`receivedAt`, `DATETIME`),
 		],
-		indexes: [],
+		indexes: [index(`twitchRoleEventMessagesReceivedAt`, [`receivedAt`])],
 	},
 	{
 		name: `twitchVerificationPanels`,
@@ -393,6 +415,9 @@ const EXPECTED_SCHEMA = [
 			column(`actionTimeout`, `TINYINT(1)`, { defaultValue: `0` }),
 			column(`actionDelete`, `TINYINT(1)`, { defaultValue: `1` }),
 			column(`timeoutMinutes`, `INTEGER`, { defaultValue: `60` }),
+			column(`breakGlassRoleId`, `VARCHAR(255)`, { nullable: true }),
+			column(`breakGlassUserIds`, `TEXT`, { nullable: true }),
+			column(`staffSpamAction`, `VARCHAR(255)`, { defaultValue: `'alert_only'` }),
 		],
 		indexes: [],
 	},
@@ -474,6 +499,7 @@ const EXPECTED_SCHEMA = [
 			index(`raidIncidentFilesIncident`, [`incidentId`]),
 			index(`raidIncidentFilesGuildHash`, [`guildId`, `hash`]),
 			index(`raidIncidentFilesMessage`, [`messageId`]),
+			index(`raidIncidentFilesIncidentHash`, [`incidentId`, `hash`]),
 		],
 	},
 	{
@@ -512,6 +538,7 @@ const EXPECTED_SCHEMA = [
 			index(`modmailTicketsGuildOpenerStatus`, [`guildId`, `openerId`, `status`]),
 			index(`modmailTicketsChannel`, [`channelId`], { unique: true }),
 			index(`modmailTicketsStatusDeleteAt`, [`status`, `deleteAt`]),
+			index(`modmailTicketsGuildStoredAt`, [`guildId`, `storedAt`]),
 			index(`modmailTicketsOneOpenPerUser`, [`guildId`, `openerId`], {
 				unique: true,
 				where: `"status" = 'open'`,
@@ -802,7 +829,9 @@ function expectedForeignKey(columnSpec) {
 		return null;
 	}
 
-	const match = columnSpec.references.match(/^(\w+)\s+\((\w+)\)\s+ON DELETE\s+(\w+)\s+ON UPDATE\s+(\w+)$/iu);
+	const match = columnSpec.references.match(
+		/^(\w+)\s+\((\w+)\)\s+ON DELETE\s+(NO ACTION|RESTRICT|SET NULL|SET DEFAULT|CASCADE)\s+ON UPDATE\s+(NO ACTION|RESTRICT|SET NULL|SET DEFAULT|CASCADE)$/iu,
+	);
 
 	if (!match) {
 		return null;
@@ -1035,7 +1064,7 @@ function summarizeReport(report) {
 	};
 }
 
-async function auditDatabase({ dbPath = DB_PATH } = {}) {
+async function auditDatabase({ dbPath = DB_PATH, quickCheck = false } = {}) {
 	const report = {
 		backupPath: null,
 		checkedAt: new Date().toISOString(),
@@ -1060,7 +1089,7 @@ async function auditDatabase({ dbPath = DB_PATH } = {}) {
 	const db = await openDatabase(dbPath);
 
 	try {
-		const integrityRows = await all(db, `PRAGMA integrity_check`);
+		const integrityRows = await all(db, quickCheck ? `PRAGMA quick_check` : `PRAGMA integrity_check`);
 		const integrityProblems = integrityRows
 			.map(row => Object.values(row)[0])
 			.filter(value => value && value !== `ok`);
@@ -1183,12 +1212,32 @@ async function rebuildTable(db, tableSpec, { force = false } = {}) {
 	await exec(db, `DROP TABLE IF EXISTS ${quoteIdentifier(rebuildName)}`);
 	await exec(db, createTableSql({ ...tableSpec, name: rebuildName }, extraColumns));
 
+	// During force migrations, install temporary unique indexes on the rebuild
+	// table BEFORE INSERT OR IGNORE so duplicate rows are actually skipped instead
+	// of failing later when final unique indexes are created.
+	const tempUniqueIndexNames = [];
+	if (force) {
+		for (let indexPosition = 0; indexPosition < tableSpec.indexes.length; indexPosition += 1) {
+			const expectedIndex = tableSpec.indexes[indexPosition];
+			if (!expectedIndex.unique) {
+				continue;
+			}
+			const tempIndexName = `${rebuildName}_uniq_${indexPosition}`;
+			tempUniqueIndexNames.push(tempIndexName);
+			await exec(db, createIndexSql(rebuildName, { ...expectedIndex, name: tempIndexName }));
+		}
+	}
+
 	if (existingColumnNames.length) {
 		await exec(db, `
 			INSERT OR ${force ? `IGNORE` : `ABORT`} INTO ${quoteIdentifier(rebuildName)} (${insertColumns.map(quoteIdentifier).join(`, `)})
 			SELECT ${selectColumns.join(`, `)}
 			FROM ${quoteIdentifier(tableSpec.name)}
 		`);
+	}
+
+	for (const tempIndexName of tempUniqueIndexNames) {
+		await exec(db, `DROP INDEX IF EXISTS ${quoteIdentifier(tempIndexName)}`);
 	}
 
 	await exec(db, `DROP TABLE ${quoteIdentifier(tableSpec.name)}`);
@@ -1255,8 +1304,11 @@ async function applyMigration({ force = false, dbPath = DB_PATH } = {}) {
 			} else {
 				await addMissingColumns(db, tableSpec, report);
 
+				const currentIndexes = await getIndexes(db, tableSpec.name);
 				for (const expectedIndex of tableSpec.indexes) {
-					await exec(db, createIndexSql(tableSpec.name, expectedIndex));
+					if (!hasMatchingIndex(currentIndexes, expectedIndex)) {
+						await exec(db, createIndexSql(tableSpec.name, expectedIndex));
+					}
 				}
 			}
 		}
@@ -1265,6 +1317,11 @@ async function applyMigration({ force = false, dbPath = DB_PATH } = {}) {
 			if (await tableExists(db, legacyTable)) {
 				await exec(db, `DROP TABLE ${quoteIdentifier(legacyTable)}`);
 			}
+		}
+
+		const fkViolations = await all(db, `PRAGMA foreign_key_check`);
+		if (fkViolations.length && !force) {
+			throw new Error(`Migration aborted because ${fkViolations.length} foreign key violation(s) remain.`);
 		}
 
 		await exec(db, `COMMIT`);
@@ -1277,6 +1334,9 @@ async function applyMigration({ force = false, dbPath = DB_PATH } = {}) {
 	}
 
 	const updatedReport = await auditDatabase({ dbPath });
+	const migrationOk = !updatedReport.errorIssues.length &&
+		!updatedReport.safeIssues.length &&
+		!updatedReport.forceIssues.length;
 
 	return {
 		...updatedReport,
@@ -1284,15 +1344,22 @@ async function applyMigration({ force = false, dbPath = DB_PATH } = {}) {
 		message: force ?
 			`Force migration complete. Backup created at ${backupPath}.` :
 			`Safe migration complete. Backup created at ${backupPath}.`,
-		ok: true,
+		ok: migrationOk,
 	};
 }
 
 async function auditDatabaseStartup({ dbPath = DB_PATH } = {}) {
-	const report = await auditDatabase({ dbPath });
+	const report = await auditDatabase({ dbPath, quickCheck: true });
+
+	const integrityErrors = report.errorIssues.filter(issue => issue.type === `integrity`);
+	if (integrityErrors.length) {
+		const detail = integrityErrors.map(issue => issue.message).join(`; `);
+		logError(`SQLite integrity check failed during startup: ${detail}`);
+		throw new Error(`Database integrity check failed: ${detail}`);
+	}
 
 	if ([`migration-required`, `force-required`, `error`].includes(report.status)) {
-		console.warn(`[Warning] Database schema mismatch. Run npm run db:migrate to migrate.`);
+		logWarn(`Database schema mismatch (${report.status}). Run npm run db:migrate to migrate.`);
 	}
 
 	return report;

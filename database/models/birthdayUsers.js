@@ -44,13 +44,19 @@ module.exports = (sequelize, DataTypes) => {
 			{
 				unique: true,
 				fields: [`guildId`, `userId`],
+				name: `birthdayUsersGuildUser`,
 			},
 			{
 				fields: [`guildId`, `month`, `day`],
+				name: `birthdayUsersGuildDate`,
 			},
 			{
 				fields: [`leftAt`],
 				name: `birthdayUsersLeftAt`,
+			},
+			{
+				fields: [`userId`],
+				name: `birthdayUsersUserId`,
 			},
 		],
 		timestamps: false,

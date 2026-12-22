@@ -24,6 +24,8 @@ const MEMBER_SCOPES = (process.env.twitchMemberScopes || ``)
 	.filter(Boolean);
 const MAX_INTERACTION_POLL_MS = 14 * 60 * 1000;
 const TOKEN_REFRESH_MARGIN_MS = 60 * 1000;
+const MAX_HELIX_PAGES = 100;
+const broadcasterRefreshLocks = new Map();
 
 function requireTwitchClientId() {
 	if (!process.env.twitchClientId) {
@@ -162,13 +164,27 @@ async function exchangeDeviceCode(deviceCode, scopes) {
 	};
 }
 
-function delay(ms) {
-	return new Promise(resolve => {
-		setTimeout(resolve, ms);
+function delay(ms, signal = null) {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(signal.reason || Object.assign(new Error(`Authorization cancelled.`), { name: `AbortError` }));
+			return;
+		}
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(signal.reason || Object.assign(new Error(`Authorization cancelled.`), { name: `AbortError` }));
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener?.(`abort`, onAbort);
+			resolve();
+		}, ms);
+		timer.unref?.();
+		signal?.addEventListener?.(`abort`, onAbort, { once: true });
 	});
 }
 
 async function waitForDeviceAuthorization(device, scopes, options = {}) {
+	const signal = options.signal || null;
 	const startedAt = Date.now();
 	const expiresAt = startedAt + Math.min(
 		Math.max(Number(device.expires_in) || 0, 1) * 1000,
@@ -177,11 +193,18 @@ async function waitForDeviceAuthorization(device, scopes, options = {}) {
 	let intervalMs = Math.max(Number(device.interval) || 5, 5) * 1000;
 
 	while (Date.now() + intervalMs < expiresAt) {
-		await delay(intervalMs);
+		await delay(intervalMs, signal);
+
+		if (signal?.aborted) {
+			throw signal.reason || Object.assign(new Error(`Authorization cancelled.`), { name: `AbortError` });
+		}
 
 		const result = await exchangeDeviceCode(device.device_code, scopes);
 
 		if (result.token) {
+			if (typeof result.token.access_token !== `string` || !result.token.access_token.trim()) {
+				throw new Error(`Twitch did not return an access token.`);
+			}
 			return result.token;
 		}
 
@@ -237,6 +260,10 @@ async function refreshAccessToken(refreshToken) {
 
 	if (!res.ok) {
 		throw new Error(data.message || `Twitch token refresh failed with ${res.status}.`);
+	}
+
+	if (typeof data?.access_token !== `string` || !data.access_token.trim()) {
+		throw new Error(`Twitch token refresh returned an invalid access token.`);
 	}
 
 	return data;
@@ -300,16 +327,15 @@ async function saveMemberLink({ guildId, discordUserId, validation }) {
 		verifiedAt: new Date(),
 	};
 
-	const existing = await TwitchRoleLinks.findOne({
+	await TwitchRoleLinks.upsert(fields);
+	return TwitchRoleLinks.findOne({
 		where: { guildId, discordUserId },
 	});
+}
 
-	if (existing) {
-		await existing.update(fields);
-		return existing;
-	}
-
-	return TwitchRoleLinks.create(fields);
+function tokenIsFresh(config) {
+	const expiresAt = config?.tokenExpiresAt ? new Date(config.tokenExpiresAt).getTime() : 0;
+	return Boolean(config?.accessToken) && expiresAt - Date.now() > TOKEN_REFRESH_MARGIN_MS;
 }
 
 async function ensureBroadcasterAccess(config, options = {}) {
@@ -317,27 +343,60 @@ async function ensureBroadcasterAccess(config, options = {}) {
 		throw new Error(`This server has no Twitch broadcaster authorization.`);
 	}
 
-	const expiresAt = config.tokenExpiresAt ? new Date(config.tokenExpiresAt).getTime() : 0;
-
-	if (!options.force && config.accessToken && expiresAt - Date.now() > TOKEN_REFRESH_MARGIN_MS) {
+	if (!options.force && tokenIsFresh(config)) {
 		return config.accessToken;
 	}
 
-	const token = await refreshAccessToken(config.refreshToken);
-	const validation = await validateToken(token.access_token);
-
-	if (validation.user_id !== config.broadcasterTwitchUserId) {
-		throw new Error(`Refreshed Twitch token belongs to a different broadcaster.`);
+	const lockKey = config.guildId || config.broadcasterTwitchUserId || `default`;
+	const existingRefresh = broadcasterRefreshLocks.get(lockKey);
+	if (existingRefresh) {
+		const token = await existingRefresh;
+		if (typeof config.reload === `function`) {
+			await config.reload().catch(() => null);
+		}
+		return config.accessToken || token;
 	}
 
-	await config.update({
-		accessToken: token.access_token,
-		refreshToken: token.refresh_token || config.refreshToken,
-		tokenExpiresAt: tokenExpiry(token.expires_in),
-		scopes: safeJson(token.scope || validation.scopes),
-	});
+	// Serialize per-guild refreshes and reload before calling Twitch so concurrent
+	// EventSub/cron/command callers do not race to rotate the same refresh token.
+	const refreshPromise = (async () => {
+		const previousAccessToken = config.accessToken;
+		if (typeof config.reload === `function`) {
+			await config.reload().catch(() => null);
+		}
+		if (!config.refreshToken) {
+			throw new Error(`This server has no Twitch broadcaster authorization.`);
+		}
+		if ((!options.force && tokenIsFresh(config)) ||
+			(options.force && config.accessToken && config.accessToken !== previousAccessToken && tokenIsFresh(config))) {
+			return config.accessToken;
+		}
 
-	return config.accessToken;
+		const token = await refreshAccessToken(config.refreshToken);
+		const validation = await validateToken(token.access_token);
+
+		if (validation.user_id !== config.broadcasterTwitchUserId) {
+			throw new Error(`Refreshed Twitch token belongs to a different broadcaster.`);
+		}
+
+		await config.update({
+			accessToken: token.access_token,
+			refreshToken: token.refresh_token || config.refreshToken,
+			tokenExpiresAt: tokenExpiry(token.expires_in),
+			scopes: safeJson(token.scope || validation.scopes),
+		});
+
+		return config.accessToken;
+	})();
+
+	broadcasterRefreshLocks.set(lockKey, refreshPromise);
+	try {
+		return await refreshPromise;
+	} finally {
+		if (broadcasterRefreshLocks.get(lockKey) === refreshPromise) {
+			broadcasterRefreshLocks.delete(lockKey);
+		}
+	}
 }
 
 async function helixRequest(config, endpoint, options = {}) {
@@ -379,9 +438,17 @@ async function helixRequest(config, endpoint, options = {}) {
 
 async function fetchAllPages(config, endpoint, params = {}) {
 	const results = [];
+	const seenCursors = new Set();
 	let cursor = null;
+	let pageCount = 0;
 
 	do {
+		if (pageCount >= MAX_HELIX_PAGES) {
+			warn(`Stopped Twitch pagination for ${endpoint} after ${MAX_HELIX_PAGES} pages.`);
+			break;
+		}
+		pageCount += 1;
+
 		const url = new URL(`${TWITCH_HELIX_BASE}${endpoint}`);
 
 		for (const [key, value] of Object.entries(params)) {
@@ -397,19 +464,33 @@ async function fetchAllPages(config, endpoint, params = {}) {
 		}
 
 		const data = await helixRequest(config, url);
-		results.push(...(data.data || []));
-		cursor = data.pagination?.cursor || null;
+		if (Array.isArray(data?.data)) {
+			results.push(...data.data);
+		}
+		const nextCursor = data?.pagination?.cursor || null;
+		if (nextCursor && seenCursors.has(nextCursor)) {
+			warn(`Detected repeated Twitch pagination cursor for ${endpoint}; stopping.`);
+			break;
+		}
+		if (nextCursor) {
+			seenCursors.add(nextCursor);
+		}
+		cursor = nextCursor;
 	} while (cursor);
 
 	return results;
 }
 
-async function fetchTwitchRoleSets(config) {
+async function fetchTwitchRoleSets(config, { twitchUserId = null } = {}) {
 	const broadcasterId = config.broadcasterTwitchUserId;
-	const vipRows = await fetchAllPages(config, `/channels/vips`, { broadcaster_id: broadcasterId });
+	const params = { broadcaster_id: broadcasterId };
+	if (twitchUserId) {
+		params.user_id = twitchUserId;
+	}
+	const vipRows = await fetchAllPages(config, `/channels/vips`, params);
 
 	return {
-		vipIds: new Set(vipRows.map(row => row.user_id)),
+		vipIds: new Set(vipRows.filter(row => row?.user_id).map(row => row.user_id)),
 	};
 }
 
@@ -645,13 +726,13 @@ async function syncMemberTwitchRoles(client, guildId, discordUserId) {
 		return result;
 	}
 
-	if (!configHasRoleMapping(config)) {
+	if (!config?.vipRoleId) {
 		result.reason = `No Discord VIP role is configured.`;
 		return result;
 	}
 
 	const guild = await fetchGuildForRoleSync(client, guildId);
-	const roleSets = await fetchTwitchRoleSets(config);
+	const roleSets = await fetchTwitchRoleSets(config, { twitchUserId: link.twitchUserId });
 
 	mergeSyncResult(result, await syncLinkRoles({
 		guild,
@@ -670,7 +751,9 @@ async function syncAllTwitchRoles(client) {
 	const results = [];
 
 	for (const config of configs) {
-		if (!config.broadcasterTwitchUserId || !configHasRoleMapping(config)) {
+		const hasActiveBroadcaster = Boolean(config.broadcasterTwitchUserId && config.vipRoleId);
+		const hasLegacyCleanup = Boolean(config.moderatorRoleId);
+		if (!hasActiveBroadcaster && !hasLegacyCleanup) {
 			continue;
 		}
 
@@ -713,37 +796,39 @@ async function applyTwitchRoleEvent(client, event) {
 			continue;
 		}
 
-		const link = await TwitchRoleLinks.findOne({
+		const links = await TwitchRoleLinks.findAll({
 			where: {
 				guildId: config.guildId,
 				twitchUserId: event.twitchUserId,
 			},
 		});
 
-		if (!link) {
+		if (!links.length) {
 			summary.skipped += 1;
 			continue;
 		}
 
 		summary.guilds += 1;
-		summary.linkedUsers += 1;
+		summary.linkedUsers += links.length;
 
 		try {
 			const guild = await fetchGuildForRoleSync(client, config.guildId);
-			const member = await guild.members.fetch(link.discordUserId).catch(() => null);
+			for (const link of links) {
+				const member = await guild.members.fetch(link.discordUserId).catch(() => null);
 
-			if (!member) {
-				summary.missingMembers += 1;
-				continue;
+				if (!member) {
+					summary.missingMembers += 1;
+					continue;
+				}
+
+				mergeSyncResult(summary, await setMemberRole({
+					guild,
+					member,
+					roleId,
+					shouldHave: event.shouldHave,
+					reason: `Twitch VIP EventSub sync`,
+				}));
 			}
-
-			mergeSyncResult(summary, await setMemberRole({
-				guild,
-				member,
-				roleId,
-				shouldHave: event.shouldHave,
-				reason: `Twitch VIP EventSub sync`,
-			}));
 		} catch (err) {
 			summary.errors.push(err.message);
 		}

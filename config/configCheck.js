@@ -111,26 +111,21 @@ if (!encryptedRuntimeEnabled) {
 
 if (databaseProtectionEnabled) {
 	const directKey = String(process.env.HACHI_DB_KEY || ``).trim();
-	const keyFilePath = resolveKeyFilePath(process.env.HACHI_DB_KEY_FILE);
+	const keyFilePath = resolveKeyFilePath(process.env.HACHI_DB_KEY_FILE, process.cwd(), process.env);
 
 	if (!directKey && !keyFilePath) {
 		fatal(`HACHI_DB_ENCRYPTION is enabled, but neither HACHI_DB_KEY_FILE nor HACHI_DB_KEY is configured.`);
 	}
 
-	if (!directKey) {
-		if (!fs.existsSync(keyFilePath)) {
-			fatal(`HACHI_DB_ENCRYPTION is enabled, but HACHI_DB_KEY_FILE was not found: ${keyFilePath}`);
-		}
-
-		const keyText = fs.readFileSync(keyFilePath, `utf8`).trim();
-
-		if (!keyText) {
-			fatal(`HACHI_DB_ENCRYPTION is enabled, but HACHI_DB_KEY_FILE is empty: ${keyFilePath}`);
-		}
+	if (!directKey && !fs.existsSync(keyFilePath)) {
+		fatal(`HACHI_DB_ENCRYPTION is enabled, but HACHI_DB_KEY_FILE was not found: ${keyFilePath}`);
 	}
 
 	try {
 		databaseKeyInfo = readDatabaseKeyFromEnv(process.env, process.cwd());
+		if (!String(databaseKeyInfo?.key || ``).trim()) {
+			fatal(`HACHI_DB_ENCRYPTION is enabled, but HACHI_DB_KEY_FILE is empty: ${keyFilePath}`);
+		}
 	} catch (err) {
 		fatal(`HACHI_DB_ENCRYPTION is enabled, but the database key could not be read:\n${err.message}`);
 	}
@@ -186,7 +181,7 @@ if (databaseStatus.encryptedLikely) {
 if (!fs.existsSync(configPath)) {
 	fatal(
 		`Missing config.json\n` +
-		`Run Hachi.exe for guided setup, or copy blank.json to config/config.json and fill in required fields.`,
+		`Run HachiGen for guided setup, or copy config/blank.json to config/config.json and fill in required fields.`,
 	);
 }
 

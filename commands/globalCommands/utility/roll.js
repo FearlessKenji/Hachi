@@ -282,7 +282,8 @@ module.exports = {
 			option
 				.setName(`expression`)
 				.setDescription(`Dice expression, such as d20, 2d6+1, 4d6kh3, or d20a.`)
-				.setRequired(true),
+				.setRequired(true)
+				.setMaxLength(300),
 		),
 
 	help: {

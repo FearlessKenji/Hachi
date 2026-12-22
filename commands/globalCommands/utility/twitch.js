@@ -41,7 +41,10 @@ const {
 } = require(`../../../utils/twitchVerificationPanels.js`);
 const { error: logError, warn } = require(`../../../utils/writeLog.js`);
 const TWITCH_VERIFY_CUSTOM_ID = `twitch:verify`;
+const MEMBER_VERIFY_COOLDOWN_MS = 15 * 1000;
 const pendingBroadcasterConnections = new Map();
+const pendingMemberVerifications = new Map();
+const memberVerifyCooldowns = new Map();
 const broadcasterSaveOperations = new Map();
 
 // Formatting helpers keep the status panel focused on setup state rather than
@@ -100,12 +103,27 @@ async function safeFollowUp(interaction, payload) {
 // The device-code flow is asynchronous after Discord receives the initial reply.
 // This helper waits in the background and reports completion/failure with a
 // follow-up instead of holding the interaction open.
-function startPollingDeviceFlow(interaction, device, scopes, handler) {
-	return waitForDeviceAuthorization(device, scopes)
+function startPollingDeviceFlow(interaction, device, scopes, handler, { signal = null } = {}) {
+	return waitForDeviceAuthorization(device, scopes, { signal })
 		.then(token => handler(token))
-		.catch(err => safeFollowUp(interaction, {
-			content: `Twitch authorization did not finish: ${err.message}`,
-		}));
+		.catch(err => {
+			if (err?.name === `AbortError` || signal?.aborted) {
+				return;
+			}
+			return safeFollowUp(interaction, {
+				content: `Twitch authorization did not finish: ${err.message}`,
+			});
+		});
+}
+
+async function revokeSupersededTokens(token) {
+	if (!token) {
+		return;
+	}
+	await Promise.allSettled([
+		revokeToken(token.access_token),
+		revokeToken(token.refresh_token),
+	]);
 }
 
 async function startBroadcasterConnect(interaction) {
@@ -121,8 +139,11 @@ async function startBroadcasterConnect(interaction) {
 
 	const guildId = interaction.guild.id;
 	const connectionAttemptId = interaction.id;
-	// A new attempt supersedes a device code that may still be polling.
-	pendingBroadcasterConnections.set(guildId, connectionAttemptId);
+	// Cancel any previous polling loop for this guild before starting a new one.
+	const previousAttempt = pendingBroadcasterConnections.get(guildId);
+	previousAttempt?.controller?.abort();
+	const controller = new globalThis.AbortController();
+	pendingBroadcasterConnections.set(guildId, { controller, id: connectionAttemptId });
 	let device;
 	try {
 		device = await startDeviceAuthorization(BROADCASTER_SCOPES);
@@ -131,7 +152,7 @@ async function startBroadcasterConnect(interaction) {
 			components: buildOpenTwitchComponents(device),
 		});
 	} catch (err) {
-		if (pendingBroadcasterConnections.get(guildId) === connectionAttemptId) {
+		if (pendingBroadcasterConnections.get(guildId)?.id === connectionAttemptId) {
 			pendingBroadcasterConnections.delete(guildId);
 		}
 		throw err;
@@ -145,7 +166,8 @@ async function startBroadcasterConnect(interaction) {
 		if (previousSave) {
 			await previousSave.catch(() => null);
 		}
-		if (pendingBroadcasterConnections.get(guildId) !== connectionAttemptId) {
+		if (pendingBroadcasterConnections.get(guildId)?.id !== connectionAttemptId) {
+			await revokeSupersededTokens(token);
 			throw new Error(`A newer Twitch broadcaster connection replaced this request.`);
 		}
 
@@ -156,9 +178,11 @@ async function startBroadcasterConnect(interaction) {
 		const currentMember = await currentGuild.members.fetch({ user: interaction.user.id, force: true });
 		if (!currentMember.permissions.has(PermissionFlagsBits.ManageGuild) &&
 			!currentMember.permissions.has(PermissionFlagsBits.Administrator)) {
+			await revokeSupersededTokens(token);
 			throw new Error(`You need Manage Server to finish connecting the Twitch broadcaster.`);
 		}
-		if (pendingBroadcasterConnections.get(guildId) !== connectionAttemptId) {
+		if (pendingBroadcasterConnections.get(guildId)?.id !== connectionAttemptId) {
+			await revokeSupersededTokens(token);
 			throw new Error(`A newer Twitch broadcaster connection replaced this request.`);
 		}
 
@@ -177,7 +201,8 @@ async function startBroadcasterConnect(interaction) {
 				broadcasterSaveOperations.delete(guildId);
 			}
 		}
-		if (pendingBroadcasterConnections.get(guildId) !== connectionAttemptId) {
+		if (pendingBroadcasterConnections.get(guildId)?.id !== connectionAttemptId) {
+			await revokeSupersededTokens(token);
 			throw new Error(`This Twitch broadcaster connection was superseded or disconnected.`);
 		}
 
@@ -191,24 +216,59 @@ async function startBroadcasterConnect(interaction) {
 		await safeFollowUp(interaction, {
 			content: `Connected Twitch broadcaster **${config.broadcasterLogin}** to this server.\n${syncLine}`,
 		});
-	}).finally(() => {
-		if (pendingBroadcasterConnections.get(guildId) === connectionAttemptId) {
+	}, { signal: controller.signal }).finally(() => {
+		if (pendingBroadcasterConnections.get(guildId)?.id === connectionAttemptId) {
 			pendingBroadcasterConnections.delete(guildId);
 		}
 	});
 }
 
 async function startMemberVerification(interaction) {
+	const verifyKey = `${interaction.guild.id}:${interaction.user.id}`;
+	const now = Date.now();
+	for (const [key, expiresAt] of memberVerifyCooldowns) {
+		if (now >= expiresAt) {
+			memberVerifyCooldowns.delete(key);
+		}
+	}
+
+	const cooldownEndsAt = memberVerifyCooldowns.get(verifyKey) || 0;
+	if (now < cooldownEndsAt) {
+		const seconds = Math.max(1, Math.ceil((cooldownEndsAt - now) / 1000));
+		await interaction.reply({
+			content: `Please wait ${seconds} second(s) before requesting another Twitch verification code.`,
+			flags: MessageFlags.Ephemeral,
+		});
+		return;
+	}
+
+	memberVerifyCooldowns.set(verifyKey, now + MEMBER_VERIFY_COOLDOWN_MS);
 	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-	const device = await startDeviceAuthorization(MEMBER_SCOPES);
+	// Cancel any earlier in-flight verification poll for this member so clicking
+	// repeatedly cannot stack unbounded OAuth polling loops.
+	const previousAttempt = pendingMemberVerifications.get(verifyKey);
+	previousAttempt?.controller?.abort();
+	const controller = new globalThis.AbortController();
+	const attemptId = interaction.id;
+	pendingMemberVerifications.set(verifyKey, { controller, id: attemptId });
 
-	await interaction.editReply({
-		content: buildDeviceContent(`## Verify Twitch Account`, device),
-		components: buildOpenTwitchComponents(device),
-	});
+	let device;
+	try {
+		device = await startDeviceAuthorization(MEMBER_SCOPES);
 
-	startPollingDeviceFlow(interaction, device, MEMBER_SCOPES, async (token) => {
+		await interaction.editReply({
+			content: buildDeviceContent(`## Verify Twitch Account`, device),
+			components: buildOpenTwitchComponents(device),
+		});
+	} catch (err) {
+		if (pendingMemberVerifications.get(verifyKey)?.id === attemptId) {
+			pendingMemberVerifications.delete(verifyKey);
+		}
+		throw err;
+	}
+
+	void startPollingDeviceFlow(interaction, device, MEMBER_SCOPES, async (token) => {
 		const validation = await validateToken(token.access_token);
 		const link = await saveMemberLink({
 			guildId: interaction.guild.id,
@@ -216,10 +276,7 @@ async function startMemberVerification(interaction) {
 			validation,
 		});
 
-		await Promise.allSettled([
-			revokeToken(token.access_token),
-			revokeToken(token.refresh_token),
-		]);
+		await revokeSupersededTokens(token);
 
 		const syncResult = await syncMemberTwitchRoles(interaction.client, interaction.guild.id, interaction.user.id);
 		const syncLine = syncResult.reason ?
@@ -229,6 +286,10 @@ async function startMemberVerification(interaction) {
 		await safeFollowUp(interaction, {
 			content: `Verified Twitch account **${link.twitchLogin}** for this server.\n${syncLine}`,
 		});
+	}, { signal: controller.signal }).finally(() => {
+		if (pendingMemberVerifications.get(verifyKey)?.id === attemptId) {
+			pendingMemberVerifications.delete(verifyKey);
+		}
 	});
 }
 
@@ -264,20 +325,17 @@ async function setRoleMappings(interaction) {
 		return;
 	}
 
+	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
 	const existing = await TwitchRoleConfigs.findByPk(interaction.guild.id);
 	const nextVipRoleId = vipRole?.id || existing?.vipRoleId || null;
 
 	try {
 		await ensureRoleIsAssignable(interaction, vipRole, `VIP`);
 	} catch (err) {
-		await interaction.reply({
-			content: err.message,
-			flags: MessageFlags.Ephemeral,
-		});
+		await interaction.editReply({ content: err.message });
 		return;
 	}
-
-	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
 	await Servers.upsert({ guildId: interaction.guild.id });
 	await TwitchRoleConfigs.upsert({
@@ -370,7 +428,10 @@ async function disconnectBroadcaster(interaction) {
 		});
 		return;
 	}
+	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 	// Disconnect also cancels an unfinished device-code connection.
+	const pendingAttempt = pendingBroadcasterConnections.get(interaction.guild.id);
+	pendingAttempt?.controller?.abort();
 	const cancelledPendingConnection = pendingBroadcasterConnections.delete(interaction.guild.id);
 	const activeSave = broadcasterSaveOperations.get(interaction.guild.id);
 	if (activeSave) {
@@ -380,11 +441,10 @@ async function disconnectBroadcaster(interaction) {
 	const config = await TwitchRoleConfigs.findByPk(interaction.guild.id);
 
 	if (!config?.broadcasterTwitchUserId) {
-		await interaction.reply({
+		await interaction.editReply({
 			content: cancelledPendingConnection ?
 				`Pending Twitch broadcaster connection cancelled.` :
 				`No Twitch broadcaster is connected for this server.`,
-			flags: MessageFlags.Ephemeral,
 		});
 		return;
 	}
@@ -409,9 +469,8 @@ async function disconnectBroadcaster(interaction) {
 
 	interaction.client.twitchRoleEventSub?.restart();
 
-	await interaction.reply({
+	await interaction.editReply({
 		content: `Twitch broadcaster disconnected. Existing verified user links and role mappings were kept.`,
-		flags: MessageFlags.Ephemeral,
 	});
 }
 
