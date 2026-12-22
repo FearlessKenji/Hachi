@@ -130,9 +130,11 @@ function readDatabaseKeyFromEnv(env = process.env, cwd = process.cwd()) {
 
 function readDatabaseKeyFromEnvFile(envPath = path.resolve(`.env`), baseEnv = process.env, cwd = process.cwd()) {
 	const parsedEnv = fs.existsSync(envPath) ? parseDotEnvContent(fs.readFileSync(envPath, `utf8`)) : {};
+	// Explicit target .env files must override inherited process.env values so
+	// tooling (and CI with an ambient HACHI_DB_KEY) opens the intended install.
 	return readDatabaseKeyFromEnv({
-		...parsedEnv,
 		...baseEnv,
+		...parsedEnv,
 	}, cwd);
 }
 
