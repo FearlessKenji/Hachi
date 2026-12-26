@@ -2,6 +2,18 @@
 
 Notable changes to Hachi are documented here.
 
+## v3.15.2 - 2026-12-26
+
+### Changed
+
+- Updated the project version to `3.15.2`.
+
+### Fixed
+
+- Applied private `permissionOverwrites` (denying `@everyone` `ViewChannel`, `SendMessages`, and `ReadMessageHistory` while allowing Hachi and configured staff roles) directly to the Modmail Tickets category during `/modmail setup` and repaired tracked open/closed ticket channel privacy.
+- Filtered `@everyone` out of Modmail `pingRoleIds` and `allowedRoleIds` in `/modmail setup` and `utils/modmail.js` so `@everyone` can never override the ticket channel deny or prevent closing a ticket from revoking the opener's access.
+- Used explicit `OverwriteType.Role`/`OverwriteType.Member` on Modmail overwrites, enforced `@everyone` privacy on ticket close/reopen, and denied `ReadMessageHistory` and `AttachFiles` alongside `ViewChannel` and `SendMessages` when closing a ticket.
+
 ## v3.15.1 - 2026-12-22
 
 ### Added

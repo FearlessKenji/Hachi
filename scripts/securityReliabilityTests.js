@@ -4,7 +4,7 @@ const { Buffer } = require(`node:buffer`);
 const fs = require(`node:fs`);
 const os = require(`node:os`);
 const path = require(`node:path`);
-const { PermissionFlagsBits, PermissionsBitField } = require(`discord.js`);
+const { OverwriteType, PermissionFlagsBits, PermissionsBitField } = require(`discord.js`);
 const {
 	decryptSecretValue,
 	encryptSecretValue,
@@ -34,6 +34,13 @@ const {
 	selectPatchNotesForAnnouncement,
 	splitAnnouncementText,
 } = require(`../utils/announcements.js`);
+const {
+	buildCategoryOverwrites,
+	buildTicketOverwrites,
+	getRoleIds,
+	memberHasConfiguredRole,
+	memberIsStaff,
+} = require(`../utils/modmail.js`);
 const { validateReleaseMetadata } = require(`./validateReleaseMetadata.js`);
 const { createPendingSessionStore } = require(`../utils/pendingSessions.js`);
 
@@ -293,6 +300,63 @@ async function runSecurityReliabilityTests(test) {
 		} finally {
 			fs.rmSync(tempRoot, { force: true, recursive: true });
 		}
+	});
+
+	await test(`Modmail category and ticket overwrites keep @everyone denied and exclude @everyone from staff roles`, () => {
+		const guildId = `guild-modmail-1`;
+		const botId = `bot-user-1`;
+		const openerId = `opener-user-1`;
+		const staffRoleId = `staff-role-1`;
+		const guild = {
+			id: guildId,
+			members: { me: { id: botId } },
+			roles: { everyone: { id: guildId } },
+		};
+		const config = {
+			allowedRoleIdsJson: JSON.stringify([guildId, staffRoleId]),
+			guildId,
+			pingRoleIdsJson: JSON.stringify([guildId]),
+		};
+
+		const roles = getRoleIds(config, guildId);
+		assert(!roles.effectiveRoleIds.includes(guildId), `getRoleIds must never include @everyone in effective Modmail roles.`);
+		assert(roles.effectiveRoleIds.length === 1 && roles.effectiveRoleIds[0] === staffRoleId, `getRoleIds should retain valid staff roles.`);
+
+		const regularMember = {
+			guild: { id: guildId },
+			permissions: new PermissionsBitField([]),
+			roles: { cache: new Map([[guildId, { id: guildId }]]) },
+		};
+		assert(!memberHasConfiguredRole(regularMember, config), `@everyone must not count as a configured Modmail role.`);
+		assert(!memberIsStaff(regularMember, config), `@everyone must not grant Modmail staff access.`);
+
+		const categoryOverwrites = buildCategoryOverwrites(guild, config);
+		const categoryEveryone = categoryOverwrites.filter(entry => entry.id === guildId);
+		assert(
+			categoryEveryone.length === 1 &&
+			categoryEveryone[0].type === OverwriteType.Role &&
+			categoryEveryone[0].deny?.includes(PermissionFlagsBits.ViewChannel) &&
+			!categoryEveryone[0].allow,
+			`Modmail category overwrites must deny ViewChannel to @everyone without duplicate allow entries.`,
+		);
+
+		const ticketOverwrites = buildTicketOverwrites(guild, openerId, config);
+		const ticketEveryone = ticketOverwrites.filter(entry => entry.id === guildId);
+		assert(
+			ticketEveryone.length === 1 &&
+			ticketEveryone[0].type === OverwriteType.Role &&
+			ticketEveryone[0].deny?.includes(PermissionFlagsBits.ViewChannel) &&
+			!ticketEveryone[0].allow,
+			`Modmail ticket overwrites must deny ViewChannel to @everyone without duplicate allow entries.`,
+		);
+		assert(
+			ticketOverwrites.some(entry => entry.id === openerId && entry.type === OverwriteType.Member && entry.allow?.includes(PermissionFlagsBits.ViewChannel)),
+			`Modmail ticket overwrites must allow ViewChannel for the opener.`,
+		);
+		assert(
+			ticketOverwrites.some(entry => entry.id === staffRoleId && entry.type === OverwriteType.Role && entry.allow?.includes(PermissionFlagsBits.ViewChannel)),
+			`Modmail ticket overwrites must allow ViewChannel for configured staff roles.`,
+		);
 	});
 }
 
