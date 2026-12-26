@@ -62,9 +62,13 @@ function parseRoleIds(value) {
 	}
 }
 
-function getRoleIds(config) {
-	const pingRoleIds = parseRoleIds(config?.pingRoleIdsJson);
-	const allowedRoleIds = parseRoleIds(config?.allowedRoleIdsJson);
+function getRoleIds(config, guildId = config?.guildId || null) {
+	// Never treat @everyone (role ID === guild ID) as a configured Modmail staff role;
+	// allowing it would override the @everyone ViewChannel deny on ticket channels and
+	// skip revoking opener access when closing tickets.
+	const excludeEveryone = id => !guildId || id !== guildId;
+	const pingRoleIds = parseRoleIds(config?.pingRoleIdsJson).filter(excludeEveryone);
+	const allowedRoleIds = parseRoleIds(config?.allowedRoleIdsJson).filter(excludeEveryone);
 
 	return {
 		allowedRoleIds,
@@ -129,13 +133,13 @@ function memberIsStaff(member, config) {
 		return true;
 	}
 
-	const { effectiveRoleIds } = getRoleIds(config);
+	const { effectiveRoleIds } = getRoleIds(config, member.guild?.id || config.guildId);
 
 	return effectiveRoleIds.some(roleId => member.roles.cache.has(roleId));
 }
 
 function memberHasConfiguredRole(member, config) {
-	const { effectiveRoleIds } = getRoleIds(config);
+	const { effectiveRoleIds } = getRoleIds(config, member?.guild?.id || config?.guildId);
 
 	return Boolean(member && effectiveRoleIds.some(roleId => member.roles.cache.has(roleId)));
 }
@@ -215,24 +219,23 @@ async function fetchGuildChannelIfPresent(guild, channelId) {
 async function ensureEntryPanel(guild, config) {
 	let channel = await fetchGuildChannelIfPresent(guild, config.entryChannelId);
 
+	const entryOverwrites = [
+		{ id: guild.roles.everyone.id, type: OverwriteType.Role, allow: entryEveryoneAllow, deny: entryEveryoneDeny },
+		{ id: guild.members.me.id, type: OverwriteType.Member, allow: entryBotAllow },
+	];
+
 	if (!channel) {
 		channel = await guild.channels.create({
 			name: `modmail`,
 			type: ChannelType.GuildText,
-			permissionOverwrites: [
-				{ id: guild.roles.everyone.id, allow: entryEveryoneAllow, deny: entryEveryoneDeny },
-				{ id: guild.members.me.id, allow: entryBotAllow },
-			],
+			permissionOverwrites: entryOverwrites,
 			reason: `Hachi Modmail setup`,
 		});
 		await config.update({ entryChannelId: channel.id });
 		invalidateEntryChannelCache(guild.id);
 	}
 
-	await channel.permissionOverwrites.set([
-		{ id: guild.roles.everyone.id, allow: entryEveryoneAllow, deny: entryEveryoneDeny },
-		{ id: guild.members.me.id, allow: entryBotAllow },
-	], `Hachi Modmail managed-channel permissions`);
+	await channel.permissionOverwrites.set(entryOverwrites, `Hachi Modmail managed-channel permissions`);
 
 	let panel = null;
 	if (config.panelMessageId) {
@@ -283,11 +286,62 @@ async function ensureEntryPanel(guild, config) {
 	return channel;
 }
 
+async function repairTrackedTicketChannelPrivacy(guild, config) {
+	const everyoneRoleId = guild.roles?.everyone?.id || guild.id;
+	const activeTickets = await ModmailTickets.findAll({
+		where: {
+			channelId: { [Op.ne]: null },
+			guildId: guild.id,
+			status: { [Op.in]: [`open`, `closed`, `stored`] },
+		},
+	});
+
+	for (const ticket of activeTickets) {
+		const channel = await fetchGuildChannelIfPresent(guild, ticket.channelId).catch(() => null);
+		if (!channel?.permissionOverwrites?.edit) {
+			continue;
+		}
+		await channel.permissionOverwrites.edit(
+			everyoneRoleId,
+			{ ViewChannel: false, SendMessages: false, ReadMessageHistory: false },
+			{ reason: `Hachi Modmail setup: hide ticket channel from @everyone`, type: OverwriteType.Role },
+		).catch(() => null);
+
+		if (ticket.status !== `open` && ticket.openerId) {
+			const opener = await guild.members.fetch(ticket.openerId).catch(() => null);
+			if (!opener || !memberHasConfiguredRole(opener, config)) {
+				await channel.permissionOverwrites.edit(
+					ticket.openerId,
+					{ ViewChannel: false, SendMessages: false, ReadMessageHistory: false, AttachFiles: false },
+					{ reason: `Hachi Modmail setup: keep closed ticket hidden from opener`, type: OverwriteType.Member },
+				).catch(() => null);
+			}
+		}
+	}
+}
+
 async function ensureInfrastructure(guild, settings) {
+	const cleanPingRoleIds = [...new Set((settings.pingRoleIds || []).filter(id => typeof id === `string` && id !== guild.id))];
+	const cleanAllowedRoleIds = [...new Set((settings.allowedRoleIds || []).filter(id => typeof id === `string` && id !== guild.id))];
+	const pendingConfig = {
+		allowedRoleIdsJson: JSON.stringify(cleanAllowedRoleIds),
+		guildId: guild.id,
+		pingRoleIdsJson: JSON.stringify(cleanPingRoleIds),
+	};
+	const categoryOverwrites = buildCategoryOverwrites(guild, pendingConfig);
 	let category = await fetchGuildChannelIfPresent(guild, settings.ticketCategoryId);
 
 	if (!category || category.type !== ChannelType.GuildCategory) {
-		category = await guild.channels.create({ name: `Modmail Tickets`, type: ChannelType.GuildCategory, reason: `Hachi Modmail setup` });
+		category = await guild.channels.create({
+			name: `Modmail Tickets`,
+			type: ChannelType.GuildCategory,
+			permissionOverwrites: categoryOverwrites,
+			reason: `Hachi Modmail setup`,
+		});
+	} else {
+		// Keep the ticket category private to Hachi and configured Modmail roles
+		// so @everyone cannot see it and accidental category syncs cannot expose tickets.
+		await category.permissionOverwrites.set(categoryOverwrites, `Hachi Modmail category permissions`);
 	}
 
 	const [config] = await ModmailConfigs.findOrCreate({
@@ -297,12 +351,13 @@ async function ensureInfrastructure(guild, settings) {
 
 	await config.update({
 		ticketCategoryId: category.id,
-		pingRoleIdsJson: JSON.stringify(settings.pingRoleIds || []),
-		allowedRoleIdsJson: JSON.stringify(settings.allowedRoleIds || []),
+		pingRoleIdsJson: JSON.stringify(cleanPingRoleIds),
+		allowedRoleIdsJson: JSON.stringify(cleanAllowedRoleIds),
 		maxStoredTickets: settings.maxStoredTickets || 50,
 	});
 
 	await ensureEntryPanel(guild, config);
+	await repairTrackedTicketChannelPrivacy(guild, config);
 	invalidateEntryChannelCache(guild.id);
 
 	return config.reload();
@@ -337,29 +392,53 @@ async function allocateTicket(guildId, openerId) {
 	});
 }
 
-function buildTicketOverwrites(guild, openerId, config) {
-	const { effectiveRoleIds } = getRoleIds(config);
-	const botAllow = [
-		PermissionFlagsBits.ViewChannel,
-		PermissionFlagsBits.SendMessages,
-		PermissionFlagsBits.ReadMessageHistory,
-		PermissionFlagsBits.ManageChannels,
-		PermissionFlagsBits.ManageMessages,
-		PermissionFlagsBits.AttachFiles,
-		PermissionFlagsBits.EmbedLinks,
-	];
-	const participantAllow = [
-		PermissionFlagsBits.ViewChannel,
-		PermissionFlagsBits.SendMessages,
-		PermissionFlagsBits.ReadMessageHistory,
-		PermissionFlagsBits.AttachFiles,
-	];
+const TICKET_BOT_ALLOW = [
+	PermissionFlagsBits.ViewChannel,
+	PermissionFlagsBits.SendMessages,
+	PermissionFlagsBits.ReadMessageHistory,
+	PermissionFlagsBits.ManageChannels,
+	PermissionFlagsBits.ManageMessages,
+	PermissionFlagsBits.AttachFiles,
+	PermissionFlagsBits.EmbedLinks,
+];
+const TICKET_PARTICIPANT_ALLOW = [
+	PermissionFlagsBits.ViewChannel,
+	PermissionFlagsBits.SendMessages,
+	PermissionFlagsBits.ReadMessageHistory,
+	PermissionFlagsBits.AttachFiles,
+];
+const TICKET_EVERYONE_DENY = [
+	PermissionFlagsBits.ViewChannel,
+	PermissionFlagsBits.SendMessages,
+	PermissionFlagsBits.ReadMessageHistory,
+];
+
+function buildCategoryOverwrites(guild, config) {
+	const everyoneRoleId = guild.roles?.everyone?.id || guild.id;
+	const botId = guild.members?.me?.id || guild.client?.user?.id;
+	const { effectiveRoleIds } = getRoleIds(config, everyoneRoleId);
 
 	return [
-		{ id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-		{ id: guild.members.me.id, allow: botAllow },
-		{ id: openerId, allow: participantAllow },
-		...effectiveRoleIds.map(roleId => ({ id: roleId, allow: participantAllow })),
+		{ id: everyoneRoleId, type: OverwriteType.Role, deny: TICKET_EVERYONE_DENY },
+		...(botId ? [{ id: botId, type: OverwriteType.Member, allow: TICKET_BOT_ALLOW }] : []),
+		...effectiveRoleIds
+			.filter(roleId => roleId !== everyoneRoleId)
+			.map(roleId => ({ id: roleId, type: OverwriteType.Role, allow: TICKET_PARTICIPANT_ALLOW })),
+	];
+}
+
+function buildTicketOverwrites(guild, openerId, config) {
+	const everyoneRoleId = guild.roles?.everyone?.id || guild.id;
+	const botId = guild.members?.me?.id || guild.client?.user?.id;
+	const { effectiveRoleIds } = getRoleIds(config, everyoneRoleId);
+
+	return [
+		{ id: everyoneRoleId, type: OverwriteType.Role, deny: TICKET_EVERYONE_DENY },
+		...(botId ? [{ id: botId, type: OverwriteType.Member, allow: TICKET_BOT_ALLOW }] : []),
+		...(openerId && openerId !== botId ? [{ id: openerId, type: OverwriteType.Member, allow: TICKET_PARTICIPANT_ALLOW }] : []),
+		...effectiveRoleIds
+			.filter(roleId => roleId !== everyoneRoleId)
+			.map(roleId => ({ id: roleId, type: OverwriteType.Role, allow: TICKET_PARTICIPANT_ALLOW })),
 	];
 }
 
@@ -473,6 +552,7 @@ async function createTicket(interaction) {
 	try {
 		channel = await interaction.guild.channels.create({
 			name: ticketName(ticket.ticketNumber),
+			type: ChannelType.GuildText,
 			parent: config.ticketCategoryId,
 			permissionOverwrites: buildTicketOverwrites(interaction.guild, interaction.user.id, config),
 			reason: `Modmail ticket opened by ${interaction.user.tag}`,
@@ -629,6 +709,18 @@ async function closeTicket(interaction, ticket, controlMessageId) {
 	};
 	try {
 		const config = await getConfig(interaction.guild.id);
+		const everyoneRoleId = interaction.guild.roles?.everyone?.id || interaction.guild.id;
+		if (everyoneRoleId && typeof interaction.channel.permissionOverwrites?.edit === `function`) {
+			const everyoneOverwrite = interaction.channel.permissionOverwrites.cache?.get?.(everyoneRoleId);
+			const everyoneDenied = Boolean(everyoneOverwrite?.deny?.has?.(PermissionFlagsBits.ViewChannel));
+			if (!everyoneDenied) {
+				await interaction.channel.permissionOverwrites.edit(
+					everyoneRoleId,
+					{ ViewChannel: false, SendMessages: false, ReadMessageHistory: false },
+					{ reason: `Modmail ticket closed: enforce @everyone privacy`, type: OverwriteType.Role },
+				).catch(() => null);
+			}
+		}
 		const opener = await interaction.guild.members.fetch(ticket.openerId).catch(() => null);
 		if (!opener || !memberHasConfiguredRole(opener, config)) {
 			previousOverwrite = snapshotPermissionOverwrite(interaction.channel.permissionOverwrites.cache.get(ticket.openerId));
@@ -637,7 +729,7 @@ async function closeTicket(interaction, ticket, controlMessageId) {
 			accessChangeAttempted = true;
 			await interaction.channel.permissionOverwrites.edit(
 				ticket.openerId,
-				{ ViewChannel: false, SendMessages: false },
+				{ ViewChannel: false, SendMessages: false, ReadMessageHistory: false, AttachFiles: false },
 				{ reason: `Modmail ticket closed`, type: OverwriteType.Member },
 			);
 		}
@@ -751,6 +843,18 @@ async function reopenTicket(interaction, ticket) {
 	const previousOverwrite = snapshotPermissionOverwrite(interaction.channel.permissionOverwrites.cache.get(ticket.openerId));
 	let accessChangeAttempted = false;
 	try {
+		const everyoneRoleId = interaction.guild.roles?.everyone?.id || interaction.guild.id;
+		if (everyoneRoleId && typeof interaction.channel.permissionOverwrites?.edit === `function`) {
+			const everyoneOverwrite = interaction.channel.permissionOverwrites.cache?.get?.(everyoneRoleId);
+			const everyoneDenied = Boolean(everyoneOverwrite?.deny?.has?.(PermissionFlagsBits.ViewChannel));
+			if (!everyoneDenied) {
+				await interaction.channel.permissionOverwrites.edit(
+					everyoneRoleId,
+					{ ViewChannel: false, SendMessages: false, ReadMessageHistory: false },
+					{ reason: `Modmail ticket reopened: enforce @everyone privacy`, type: OverwriteType.Role },
+				).catch(() => null);
+			}
+		}
 		accessChangeAttempted = true;
 		await interaction.channel.permissionOverwrites.edit(ticket.openerId, {
 			ViewChannel: true,
@@ -1225,7 +1329,9 @@ async function cleanupClosedTickets(client, now = new Date()) {
 }
 
 module.exports = {
+	buildCategoryOverwrites,
 	buildEntryPanel,
+	buildTicketOverwrites,
 	cleanupClosedTickets,
 	createTicket,
 	enforceEntryChannel,
@@ -1234,6 +1340,7 @@ module.exports = {
 	getRoleIds,
 	handleTicketComponent,
 	invalidateEntryChannelCache,
+	memberHasConfiguredRole,
 	memberIsStaff,
 	restoreDeletedPanel,
 	ticketName,

@@ -37,14 +37,15 @@ function setupEmbed(settings) {
 	return new EmbedBuilder()
 		.setColor(0x5865f2)
 		.setTitle(`Modmail Setup`)
-		.setDescription(`Hachi will create and exclusively manage **#modmail** plus a **Modmail Tickets** category.`)
+		.setDescription(`Hachi will create and exclusively manage **#modmail** plus a private **Modmail Tickets** category.`)
 		.addFields(
 			{ name: `Ping Roles`, value: formatRoles(settings.pingRoleIds) },
 			{ name: `Access-only Roles`, value: formatRoles(settings.allowedRoleIds) },
 			{ name: `Effective Allowed Roles`, value: formatRoles(effective) },
 			{ name: `Stored Ticket Limit`, value: String(settings.maxStoredTickets) },
+			...(settings.notice ? [{ name: `Note`, value: settings.notice }] : []),
 		)
-		.setFooter({ text: `Ping roles automatically receive ticket access.` });
+		.setFooter({ text: `Ping roles automatically receive ticket access. @everyone cannot be added.` });
 }
 
 function setupComponents(setupId) {
@@ -93,11 +94,20 @@ async function handleSetup(interaction, setupId, action) {
 		return interaction.update({ content: `You need Manage Server to set up modmail.`, embeds: [], components: [] });
 	}
 
+	settings.notice = null;
 	if (action === `ping`) {
-		settings.pingRoleIds = interaction.values;
+		const hadEveryone = interaction.values.includes(interaction.guild.id);
+		settings.pingRoleIds = interaction.values.filter(id => id !== interaction.guild.id);
+		if (hadEveryone) {
+			settings.notice = `Ignored @everyone because ticket channels must stay private to configured staff roles and the ticket opener.`;
+		}
 	}
 	if (action === `allowed`) {
-		settings.allowedRoleIds = interaction.values;
+		const hadEveryone = interaction.values.includes(interaction.guild.id);
+		settings.allowedRoleIds = interaction.values.filter(id => id !== interaction.guild.id);
+		if (hadEveryone) {
+			settings.notice = `Ignored @everyone because ticket channels must stay private to configured staff roles and the ticket opener.`;
+		}
 	}
 	if (action === `limit`) {
 		settings.maxStoredTickets = Number(interaction.values[0]);

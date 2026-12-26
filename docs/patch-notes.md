@@ -4,6 +4,13 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
+# v3.15.2 - 2026-12-26
+
+### Modmail
+
+- The Modmail Tickets category is now kept private to Hachi and configured Modmail staff roles (`@everyone` cannot view it or ticket channels), and `@everyone` can no longer be selected as a Modmail access or ping role.
+- Closing a Modmail ticket now removes the opener's ability to view, read history, send messages, or attach files until the ticket is reopened, and ensures `@everyone` remains denied access; re-running `/modmail setup` repairs privacy on existing open and closed ticket channels.
+
 # v3.15.0 - 2026-12-22
 
 ### Link Fixing
