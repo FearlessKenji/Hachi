@@ -4,6 +4,13 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
+# v3.16.0 - 2026-12-26
+
+### Stream Notifications
+
+- Fixed Kick VoD link retrieval after streams end so ended Kick announcements update with the replay link and thumbnail again.
+- Viewer-count-only edits on live stream alerts are now throttled to every 5 minutes while title, category, and stream-ended updates remain immediate.
+
 # v3.15.2 - 2026-12-26
 
 ### Modmail

@@ -5,12 +5,29 @@
 // server/channel state efficiently for each cron tick.
 const { EmbedBuilder } = require(`discord.js`);
 const { URL } = require(`node:url`);
+const { Op } = require(`sequelize`);
 const { Servers, Channels } = require(`../database/dbObjects.js`);
 const { warn } = require(`../utils/writeLog.js`);
 
 const STREAM_TIME_ZONE = `America/New_York`;
 // Retry age begins when Hachi confirms the stream ended, not when it started.
 const VOD_WAIT_MS = 6 * 60 * 60 * 1000;
+// Viewer counts change almost every poll; throttle viewer-only Discord edits
+// while still applying title, category, link, and offline changes immediately.
+const VIEWER_ONLY_EDIT_INTERVAL_MS = 5 * 60 * 1000;
+const MAX_TRACKED_EDIT_TIMESTAMPS = 2000;
+const lastLiveEditTimestamps = new Map();
+
+function rememberLiveEditTimestamp(messageId, timestamp = Date.now()) {
+	if (!messageId) {
+		return;
+	}
+	lastLiveEditTimestamps.delete(messageId);
+	lastLiveEditTimestamps.set(messageId, timestamp);
+	if (lastLiveEditTimestamps.size > MAX_TRACKED_EDIT_TIMESTAMPS) {
+		lastLiveEditTimestamps.delete(lastLiveEditTimestamps.keys().next().value);
+	}
+}
 
 const streamTimeFormatter = new Intl.DateTimeFormat(`en-US`, {
 	day: `numeric`,
@@ -81,10 +98,13 @@ function groupChannels(channels) {
 }
 
 async function loadState() {
-	const [servers, channels] = await Promise.all([
-		Servers.findAll({ raw: true }),
-		Channels.findAll({ raw: true }),
-	]);
+	// Exclude servers Hachi has left (during their 7-day retention window) so
+	// stream polls neither query provider APIs for them nor log missing channels.
+	const servers = await Servers.findAll({ raw: true, where: { leftAt: null } });
+	const activeGuildIds = [...new Set(servers.map(server => server.guildId).filter(Boolean))];
+	const channels = activeGuildIds.length ?
+		await Channels.findAll({ raw: true, where: { guildId: { [Op.in]: activeGuildIds } } }) :
+		[];
 	const validChannels = channels.filter(
 		c => c.channelName && /^[a-z0-9_-]+$/u.test(c.channelName),
 	);
@@ -156,7 +176,7 @@ function comparableImageUrl(value) {
 	}
 }
 
-function comparableLiveEmbed(embed) {
+function comparableLiveEmbed(embed, { includeViewers = true } = {}) {
 	const data = typeof embed?.toJSON === `function` ? embed.toJSON() : embed;
 	if (!data) {
 		return null;
@@ -166,11 +186,13 @@ function comparableLiveEmbed(embed) {
 		description: data.description || null,
 		url: data.url || null,
 		color: data.color ?? null,
-		fields: (data.fields || []).map(field => ({
-			name: field.name,
-			value: field.value,
-			inline: Boolean(field.inline),
-		})),
+		fields: (data.fields || [])
+			.filter(field => includeViewers || field.name !== `Viewers`)
+			.map(field => ({
+				name: field.name,
+				value: field.value,
+				inline: Boolean(field.inline),
+			})),
 		thumbnail: comparableImageUrl(data.thumbnail?.url),
 		image: comparableImageUrl(data.image?.url),
 		// Preserve a corrected start time while ignoring the changing edit time.
@@ -178,7 +200,16 @@ function comparableLiveEmbed(embed) {
 	};
 }
 
-async function syncMessage({ discordChannel, messageId, shouldEdit, content, embed, allowedRoleId, onSend }) {
+async function syncMessage({
+	discordChannel,
+	messageId,
+	shouldEdit,
+	content,
+	embed,
+	allowedRoleId,
+	onSend,
+	now = Date.now(),
+}) {
 	// Provider text can contain Discord mention syntax. Only the configured
 	// notification role may ping when an alert is sent or refreshed.
 	const allowedMentions = { parse: [], roles: allowedRoleId ? [allowedRoleId] : [] };
@@ -187,18 +218,34 @@ async function syncMessage({ discordChannel, messageId, shouldEdit, content, emb
 		const existingMessage = await fetchMessage(discordChannel, messageId);
 		if (existingMessage) {
 			// Keep the one-minute provider poll accurate without a Discord write when
-			// title, viewer count, category, role, and other visible fields are unchanged.
+			// visible fields are unchanged, and throttle viewer-count-only edits.
 			const sameContent = existingMessage.content === content;
-			const sameEmbed = JSON.stringify(comparableLiveEmbed(existingMessage.embeds?.[0])) ===
-				JSON.stringify(comparableLiveEmbed(embed));
-			if (!sameContent || !sameEmbed) {
+			const sameNonViewerEmbed = JSON.stringify(comparableLiveEmbed(existingMessage.embeds?.[0], { includeViewers: false })) ===
+				JSON.stringify(comparableLiveEmbed(embed, { includeViewers: false }));
+			const sameFullEmbed = sameNonViewerEmbed &&
+				JSON.stringify(comparableLiveEmbed(existingMessage.embeds?.[0], { includeViewers: true })) ===
+				JSON.stringify(comparableLiveEmbed(embed, { includeViewers: true }));
+			const requiresImmediateEdit = !sameContent || !sameNonViewerEmbed;
+
+			if (requiresImmediateEdit) {
 				await existingMessage.edit({ content, embeds: [embed], allowedMentions });
+				rememberLiveEditTimestamp(existingMessage.id, now);
+			} else if (!sameFullEmbed) {
+				const lastEditedAt = lastLiveEditTimestamps.get(existingMessage.id) ??
+					existingMessage.editedTimestamp ??
+					existingMessage.createdTimestamp ??
+					0;
+				if (!lastEditedAt || (now - lastEditedAt) >= VIEWER_ONLY_EDIT_INTERVAL_MS) {
+					await existingMessage.edit({ content, embeds: [embed], allowedMentions });
+					rememberLiveEditTimestamp(existingMessage.id, now);
+				}
 			}
 			return existingMessage;
 		}
 	}
 
 	const message = await discordChannel.send({ content, embeds: [embed], allowedMentions });
+	rememberLiveEditTimestamp(message.id, now);
 	try {
 		await onSend(message);
 	} catch (err) {

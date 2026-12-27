@@ -79,6 +79,11 @@ function matchesStartLabel(livestream, startLabel) {
 	return false;
 }
 
+function hasPlayableVod(livestream) {
+	const video = livestream?.video;
+	return Boolean(video?.uuid && !video.deleted_at && !video.is_private);
+}
+
 async function getLatest(channelName, startLabel = null, providerStartTime = null) {
 	const safeSlug = String(channelName || ``).trim();
 	if (!safeSlug || !/^[a-z0-9_-]+$/iu.test(safeSlug)) {
@@ -86,8 +91,10 @@ async function getLatest(channelName, startLabel = null, providerStartTime = nul
 	}
 
 	try {
+		// Kick emptied previous_livestreams on /api/v1/channels/<slug>; past
+		// broadcasts and their video UUIDs now come from /api/v2/channels/<slug>/videos.
 		const res = await fetchProviderApi(
-			`https://kick.com/api/v1/channels/${encodeURIComponent(safeSlug)}`,
+			`https://kick.com/api/v2/channels/${encodeURIComponent(safeSlug)}/videos`,
 			{
 				headers: {
 					'Accept': `application/json`,
@@ -121,7 +128,9 @@ async function getLatest(channelName, startLabel = null, providerStartTime = nul
 		}
 
 		const data = await res.json();
-		const pastStreams = Array.isArray(data?.previous_livestreams) ? data.previous_livestreams.filter(Boolean) : [];
+		const pastStreams = Array.isArray(data) ?
+			data.filter(Boolean) :
+			(Array.isArray(data?.previous_livestreams) ? data.previous_livestreams.filter(Boolean) : []);
 		const exactStart = parseKickStartTime(providerStartTime);
 		let matchingStreams;
 		if (exactStart) {
@@ -135,13 +144,15 @@ async function getLatest(channelName, startLabel = null, providerStartTime = nul
 		} else if (startLabel) {
 			matchingStreams = pastStreams.filter(stream => matchesStartLabel(stream, startLabel));
 		} else {
-			matchingStreams = pastStreams.slice(0, 1);
+			// The v2 videos list includes an active livestream at index 0 with is_live: true.
+			// Skip active broadcasts when falling back without a saved start timestamp.
+			matchingStreams = pastStreams.filter(stream => !stream.is_live).slice(0, 1);
 		}
 		// An ambiguous legacy minute is safer left pending than linked to the
-		// wrong session. The first item without a saved start is a best effort.
+		// wrong session. The first ended item without a saved start is a best effort.
 		const livestream = matchingStreams.length === 1 ? matchingStreams[0] : null;
 
-		if (!livestream?.video?.uuid) {
+		if (!hasPlayableVod(livestream)) {
 			logReplayRecovery(safeSlug);
 			return null;
 		}

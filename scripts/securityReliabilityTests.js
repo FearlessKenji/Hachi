@@ -42,6 +42,7 @@ const {
 	memberIsStaff,
 } = require(`../utils/modmail.js`);
 const { validateReleaseMetadata } = require(`./validateReleaseMetadata.js`);
+const interactionCreateEvent = require(`../events/eventsInteractionCreate.js`);
 const { createPendingSessionStore } = require(`../utils/pendingSessions.js`);
 
 function assert(condition, message) {
@@ -356,6 +357,45 @@ async function runSecurityReliabilityTests(test) {
 		assert(
 			ticketOverwrites.some(entry => entry.id === staffRoleId && entry.type === OverwriteType.Role && entry.allow?.includes(PermissionFlagsBits.ViewChannel)),
 			`Modmail ticket overwrites must allow ViewChannel for configured staff roles.`,
+		);
+	});
+
+	await test(`interaction router delegates command-level autocomplete handlers and falls back to shared choices`, async () => {
+		let delegatedChoices = null;
+		const customAutocompleteInteraction = {
+			client: {
+				commands: new Map([[`announce`, {
+					async autocomplete(interaction) {
+						await interaction.respond([{ name: `v3.15.2 - 2026-12-26`, value: `v3.15.2` }]);
+					},
+				}]]),
+			},
+			commandName: `announce`,
+			isAutocomplete: () => true,
+			respond: async choices => {
+				delegatedChoices = choices;
+			},
+		};
+		await interactionCreateEvent.execute(customAutocompleteInteraction);
+		assert(
+			Array.isArray(delegatedChoices) && delegatedChoices.length === 1 && delegatedChoices[0].value === `v3.15.2`,
+			`InteractionCreate should delegate to command.autocomplete when defined.`,
+		);
+
+		let fallbackChoices = null;
+		const sharedAutocompleteInteraction = {
+			client: { commands: new Map() },
+			commandName: `birthday`,
+			isAutocomplete: () => true,
+			options: { getFocused: () => ({ name: `month`, value: `dec` }) },
+			respond: async choices => {
+				fallbackChoices = choices;
+			},
+		};
+		await interactionCreateEvent.execute(sharedAutocompleteInteraction);
+		assert(
+			Array.isArray(fallbackChoices) && fallbackChoices.some(choice => choice.value === `December`),
+			`InteractionCreate should fall back to shared autocompletes when command.autocomplete is absent.`,
 		);
 	});
 }

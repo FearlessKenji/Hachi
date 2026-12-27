@@ -52,44 +52,44 @@ async function validateKickVodLookup() {
 			requestedUrl = url;
 			return {
 				ok: true,
-				json: async () => ({
-					slug: `current_kick_channel`,
-					previous_livestreams: [{
+				json: async () => ([
+					{
+						is_live: true,
+						session_title: `Currently live stream`,
+						start_time: `2026-10-23 12:00:00`,
+						video: { uuid: `live-vod` },
+					},
+					{
+						is_live: false,
 						session_title: `Test stream`,
 						start_time: `2026-10-23 08:09:00`,
 						video: { uuid: `test-vod` },
-					}],
-				}),
+					},
+				]),
 			};
 		};
 		const vod = await getLatest(`current_kick_channel`);
 		assert(recoveryMessages.length === 0, `An unrelated Kick VoD lookup logged a false recovery.`);
-		assert(requestedUrl === `https://kick.com/api/v1/channels/current_kick_channel`, `Kick VoD lookup used the wrong channel endpoint.`);
+		assert(requestedUrl === `https://kick.com/api/v2/channels/current_kick_channel/videos`, `Kick VoD lookup used the wrong channel endpoint.`);
 		assert(vod?.url === `https://kick.com/current_kick_channel/videos/test-vod`, `Kick VoD lookup did not return the replay link.`);
 		assert(vod?.title === `Test stream`, `Kick VoD lookup lost the replay title.`);
 		assert(vod?.startTime === `2026-10-23 08:09:00`, `Kick VoD lookup lost the past stream start time.`);
 		global.fetch = async () => ({
 			ok: true,
-			json: async () => ({
-				slug: `current_kick_channel`,
-				previous_livestreams: [
-					{ session_title: `Just ended`, video: null },
-					{ session_title: `Older stream`, video: { uuid: `older-vod` } },
-				],
-			}),
+			json: async () => ([
+				{ is_live: false, session_title: `Just ended`, video: null },
+				{ is_live: false, session_title: `Older stream`, video: { uuid: `older-vod` } },
+			]),
 		});
 		assert(await getLatest(`current_kick_channel`) === null,
 			`Kick should wait for the newest stream's replay instead of linking an older VoD.`);
 
 		global.fetch = async () => ({
 			ok: true,
-			json: async () => ({
-				slug: `current_kick_channel`,
-				previous_livestreams: [
-					{ start_time: `2026-10-23 08:09:40`, video: { uuid: `newer-replay` } },
-					{ start_time: `2026-10-23 08:09:10`, video: { uuid: `original-replay` } },
-				],
-			}),
+			json: async () => ([
+				{ is_live: false, start_time: `2026-10-23 08:09:40`, video: { uuid: `newer-replay` } },
+				{ is_live: false, start_time: `2026-10-23 08:09:10`, video: { uuid: `original-replay` } },
+			]),
 		});
 		const sameMinuteLabel = `10/23/2026, 4:09 AM EDT`;
 		const exactReplay = await getLatest(
@@ -136,7 +136,7 @@ async function validateReplayFailureLogging() {
 
 		global.fetch = async url => url.includes(`twitch.tv`) ?
 			{ ok: true, json: async () => ({ data: [] }) } :
-			{ ok: true, json: async () => ({ previous_livestreams: [] }) };
+			{ ok: true, json: async () => ([]) };
 		await twitchVods.getForStream(`broadcaster`, `stream`, `client`, `token`);
 		await kickVods.getLatest(`broadcaster`);
 		assert(recoveries.length === 2 && recoveries.some(message => message.includes(`Twitch`)) &&
@@ -354,21 +354,29 @@ async function validateStreamUpdateSuppression() {
 		},
 	};
 	const channel = { messages: { cache: new Map([[message.id, message]]) } };
-	const sync = embed => syncMessage({
+	const baseNow = Date.parse(`2026-11-08T12:10:00Z`);
+	const sync = (embed, now = baseNow) => syncMessage({
 		discordChannel: channel,
 		messageId: message.id,
 		shouldEdit: true,
 		content: message.content,
 		embed,
 		allowedRoleId: `notify-role`,
+		now,
 		onSend: () => { throw new Error(`An existing alert should not be resent.`); },
 	});
 	await sync(liveEmbed({ ...embedOptions, image: `https://example.com/preview.jpg?cacheBypass=2` }));
 	assert(edits.length === 0, `An unchanged live alert was edited only for its footer or preview query.`);
-	await sync(liveEmbed({ ...embedOptions, viewers: 12 }));
+	await sync(liveEmbed({ ...embedOptions, viewers: 12 }), baseNow);
 	assert(edits.length === 1 && edits[0].allowedMentions.roles.join(`,`) === `notify-role` &&
 		edits[0].allowedMentions.parse.length === 0,
 	`A changed viewer count did not update the alert with configured-role-only mentions.`);
+	await sync(liveEmbed({ ...embedOptions, viewers: 13 }), baseNow + 60_000);
+	assert(edits.length === 1, `Viewer-count-only edits should be throttled within the 5-minute window.`);
+	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 13 }), baseNow + 120_000);
+	assert(edits.length === 2, `Title or category changes must bypass the viewer-only edit throttle.`);
+	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 14 }), baseNow + 120_000 + (5 * 60 * 1000));
+	assert(edits.length === 3, `Viewer-count-only edits should resume once the 5-minute interval elapses.`);
 }
 
 async function validateReplayWorkerBounds() {

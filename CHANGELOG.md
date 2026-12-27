@@ -2,6 +2,18 @@
 
 Notable changes to Hachi are documented here.
 
+## v3.16.0 - 2026-12-26
+
+### Changed
+
+- Updated the project version to `3.16.0`.
+
+### Fixed
+
+- Switched Kick VoD lookups in `modules/kickVods.js` from `/api/v1/channels/<slug>` (where Kick emptied `previous_livestreams`) to `/api/v2/channels/<slug>/videos`, skipping active live entries on fallback lookups and private/deleted videos.
+- Throttled viewer-count-only live stream embed edits to every 5 minutes (while still applying title, category, thumbnail, and offline updates immediately) and excluded departed servers (`leftAt: null`) from `loadState()` in `modules/streamUtils.js`.
+- Delegated autocomplete interactions in `events/eventsInteractionCreate.js` to command-owned `autocomplete(interaction)` handlers (fixing `/announce patch-notes version` autocomplete) before falling back to `utils/autocompletes.js`.
+
 ## v3.15.2 - 2026-12-26
 
 ### Changed
