@@ -176,7 +176,8 @@ async function setBirthday(interaction) {
 }
 
 async function viewBirthday(interaction) {
-	const user = interaction.options.getUser(`user`, true);
+	const user = interaction.options.getUser(`user`) || interaction.user;
+	const isSelf = user.id === interaction.user.id;
 	const birthday = await BirthdayUsers.findOne({
 		raw: true,
 		where: {
@@ -188,14 +189,16 @@ async function viewBirthday(interaction) {
 
 	if (!birthday) {
 		await interaction.reply({
-			content: `${user} has not set a birthday.`,
+			content: isSelf ? `You have not set a birthday.` : `${user} has not set a birthday.`,
 			flags: MessageFlags.Ephemeral,
 		});
 		return;
 	}
 
 	await interaction.reply({
-		content: `${user}'s birthday is ${formatBirthday(birthday.month, birthday.day)}.`,
+		content: isSelf ?
+			`Your birthday is ${formatBirthday(birthday.month, birthday.day)}.` :
+			`${user}'s birthday is ${formatBirthday(birthday.month, birthday.day)}.`,
 		flags: MessageFlags.Ephemeral,
 	});
 }
@@ -256,14 +259,21 @@ function formatBoundedListReply(header, lines) {
 }
 
 async function listBirthdays(interaction) {
-	const month = parseMonth(interaction.options.getString(`month`, true));
-
-	if (!month) {
-		await interaction.reply({
-			content: `I couldn't understand that month. Try something like \`January\`, \`Jan\`, or \`1\`.`,
-			flags: MessageFlags.Ephemeral,
-		});
-		return;
+	const rawMonth = interaction.options.getString(`month`);
+	let month;
+	if (rawMonth) {
+		month = parseMonth(rawMonth);
+		if (!month) {
+			await interaction.reply({
+				content: `I couldn't understand that month. Try something like \`January\`, \`Jan\`, or \`1\`.`,
+				flags: MessageFlags.Ephemeral,
+			});
+			return;
+		}
+	} else {
+		const config = await getBirthdayConfigOrDefault(interaction.guild.id);
+		const zone = isValidTimezone(config.timezone) ? config.timezone : `UTC`;
+		month = DateTime.now().setZone(zone).month;
 	}
 
 	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -1210,12 +1220,11 @@ module.exports = {
 		.addSubcommand(subcommand =>
 			subcommand
 				.setName(`view`)
-				.setDescription(`View a member's birthday.`)
+				.setDescription(`View your birthday or another member's birthday.`)
 				.addUserOption(option =>
 					option
 						.setName(`user`)
-						.setDescription(`Member to view.`)
-						.setRequired(true),
+						.setDescription(`Member to view (defaults to you).`),
 				),
 		)
 		.addSubcommand(subcommand =>
@@ -1225,9 +1234,8 @@ module.exports = {
 				.addStringOption(option =>
 					option
 						.setName(`month`)
-						.setDescription(`Month, such as January or 1.`)
-						.setAutocomplete(true)
-						.setRequired(true),
+						.setDescription(`Month, such as January or 1 (defaults to the current month).`)
+						.setAutocomplete(true),
 				),
 		)
 		.addSubcommand(subcommand =>

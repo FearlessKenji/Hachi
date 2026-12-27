@@ -1,16 +1,79 @@
 // Shared stream-notification helpers.
 //
 // Twitch and Kick notifications use the same Discord-side behavior: find target
-// channels, build embeds, fetch/edit messages, format role mentions, and load
-// server/channel state efficiently for each cron tick.
-const { EmbedBuilder } = require(`discord.js`);
+// channels, build embeds and link buttons, fetch/edit messages, track offline
+// reconnect grace windows, format role mentions, and load server/channel state.
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } = require(`discord.js`);
 const { URL } = require(`node:url`);
+const { Op } = require(`sequelize`);
 const { Servers, Channels } = require(`../database/dbObjects.js`);
 const { warn } = require(`../utils/writeLog.js`);
 
 const STREAM_TIME_ZONE = `America/New_York`;
+const STREAM_HANDLE_PATTERN = /^[a-z0-9_-]+$/u;
 // Retry age begins when Hachi confirms the stream ended, not when it started.
 const VOD_WAIT_MS = 6 * 60 * 60 * 1000;
+// Viewer counts change almost every poll; throttle viewer-only Discord edits
+// while still applying title, category, link, and offline changes immediately.
+const VIEWER_ONLY_EDIT_INTERVAL_MS = 5 * 60 * 1000;
+// Wait 90 seconds before marking a live stream ended so brief OBS/ingest drops
+// reconnect cleanly on the same Discord alert without a duplicate ping.
+const OFFLINE_GRACE_MS = 90 * 1000;
+const MAX_TRACKED_STATE_ENTRIES = 2000;
+const lastLiveEditTimestamps = new Map();
+const offlineGraceEntries = new Map();
+
+function setBoundedMapEntry(map, key, value) {
+	map.delete(key);
+	map.set(key, value);
+	if (map.size > MAX_TRACKED_STATE_ENTRIES) {
+		map.delete(map.keys().next().value);
+	}
+}
+
+function rememberLiveEditTimestamp(messageId, timestamp = Date.now()) {
+	if (!messageId) {
+		return;
+	}
+	setBoundedMapEntry(lastLiveEditTimestamps, messageId, timestamp);
+}
+
+function offlineGraceKey(provider, channelId) {
+	return `${String(provider || ``).toLowerCase()}:${channelId}`;
+}
+
+function shouldDelayOfflineEnd(provider, channelId, messageId, { now = Date.now(), graceMs = OFFLINE_GRACE_MS } = {}) {
+	const key = offlineGraceKey(provider, channelId);
+	if (!Number.isFinite(graceMs) || graceMs <= 0) {
+		offlineGraceEntries.delete(key);
+		return false;
+	}
+	const existing = offlineGraceEntries.get(key);
+	if (!existing || existing.messageId !== messageId) {
+		setBoundedMapEntry(offlineGraceEntries, key, { firstOfflineAt: now, messageId });
+		return true;
+	}
+	if ((now - existing.firstOfflineAt) < graceMs) {
+		return true;
+	}
+	// Keep the expired grace entry until clearOfflineGrace() runs after a
+	// successful offline edit so transient Discord failures retry immediately.
+	return false;
+}
+
+function consumeOfflineGrace(provider, channelId, messageId, { now = Date.now(), graceMs = OFFLINE_GRACE_MS } = {}) {
+	const key = offlineGraceKey(provider, channelId);
+	const existing = offlineGraceEntries.get(key);
+	offlineGraceEntries.delete(key);
+	if (!existing || existing.messageId !== messageId) {
+		return false;
+	}
+	return Number.isFinite(graceMs) && graceMs > 0 && (now - existing.firstOfflineAt) < graceMs;
+}
+
+function clearOfflineGrace(provider, channelId) {
+	offlineGraceEntries.delete(offlineGraceKey(provider, channelId));
+}
 
 const streamTimeFormatter = new Intl.DateTimeFormat(`en-US`, {
 	day: `numeric`,
@@ -22,10 +85,61 @@ const streamTimeFormatter = new Intl.DateTimeFormat(`en-US`, {
 	year: `numeric`,
 });
 
-function formatStreamTime(input) {
-	const date = input instanceof Date ? input : new Date(input);
+const streamDateFormatter = new Intl.DateTimeFormat(`en-US`, {
+	day: `numeric`,
+	month: `numeric`,
+	timeZone: STREAM_TIME_ZONE,
+	year: `numeric`,
+});
 
-	if (Number.isNaN(date.getTime())) {
+function parseValidDate(input) {
+	if (input instanceof Date) {
+		return Number.isNaN(input.getTime()) ? null : input;
+	}
+	if (typeof input === `number`) {
+		const date = new Date(input);
+		return Number.isNaN(date.getTime()) ? null : date;
+	}
+	if (typeof input === `string` && input.trim()) {
+		const trimmed = input.trim();
+		// Support SQL-style UTC timestamps returned by Kick endpoints.
+		const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/u.test(trimmed) ?
+			`${trimmed.replace(` `, `T`)}Z` :
+			trimmed;
+		const date = new Date(normalized);
+		return Number.isNaN(date.getTime()) ? null : date;
+	}
+	return null;
+}
+
+function toUnixSeconds(input) {
+	const date = parseValidDate(input);
+	return date ? Math.floor(date.getTime() / 1000) : null;
+}
+
+function formatDiscordTime(input) {
+	const unix = toUnixSeconds(input);
+	return unix !== null ? `<t:${unix}:t>` : `Unknown`;
+}
+
+function formatStreamDate(input) {
+	const date = parseValidDate(input);
+	if (!date) {
+		return null;
+	}
+	const parts = Object.fromEntries(
+		streamDateFormatter
+			.formatToParts(date)
+			.filter(part => part.type !== `literal`)
+			.map(part => [part.type, part.value]),
+	);
+	return `${parts.month}/${parts.day}/${parts.year}`;
+}
+
+function formatStreamTime(input) {
+	const date = parseValidDate(input);
+
+	if (!date) {
 		return `unknown time`;
 	}
 
@@ -39,31 +153,79 @@ function formatStreamTime(input) {
 	return `${parts.month}/${parts.day}/${parts.year}, ${parts.hour}:${parts.minute} ${parts.dayPeriod} ${parts.timeZoneName}`;
 }
 
-function liveFooter(startedAt) {
-	return `Started ${formatStreamTime(startedAt)}. Last edited ${formatStreamTime(new Date())}.`;
+function extractStartUnix(embed) {
+	const startedValue = (embed?.fields || []).find(field => field.name === `Started`)?.value;
+	const match = typeof startedValue === `string` ? /<t:(\d+)(?::[tTdDfFR])?>/u.exec(startedValue) : null;
+	if (!match) {
+		return null;
+	}
+	const unix = Number(match[1]);
+	return Number.isSafeInteger(unix) && unix > 0 ? unix : null;
 }
 
-function offlineFooter(existingEmbed) {
-	const previousFooter = existingEmbed?.footer?.text;
-	// A replay may arrive on a later poll. Keep the time recorded by the first
-	// offline edit rather than changing it each time the replay lookup runs.
-	if (previousFooter && /Stream ended .+\.$/u.test(previousFooter)) {
+function extractLegacyStartLabel(embed) {
+	const label = embed?.footer?.text?.match(/^Started (.+?)\. (?:Last edited|Stream ended(?: at)?) /u)?.[1];
+	return label && label !== `unknown time` ? label : null;
+}
+
+function extractStartLabel(embed) {
+	const unix = extractStartUnix(embed);
+	if (unix !== null) {
+		return formatStreamTime(new Date(unix * 1000));
+	}
+	return extractLegacyStartLabel(embed);
+}
+
+function extractStartDate(embed) {
+	const unix = extractStartUnix(embed);
+	if (unix !== null) {
+		return formatStreamDate(new Date(unix * 1000));
+	}
+	const footerText = embed?.footer?.text || ``;
+	const legacyMatch = /^Started (\d{1,2}\/\d{1,2}\/\d{4}),/u.exec(footerText);
+	if (legacyMatch) {
+		return legacyMatch[1];
+	}
+	const dateMatch = /^(\d{1,2}\/\d{1,2}\/\d{4})(?:\s*[–-]\s*\d{1,2}\/\d{1,2}\/\d{4})?$/u.exec(footerText.trim());
+	return dateMatch ? dateMatch[1] : null;
+}
+
+function liveFooter(startedAt) {
+	return formatStreamDate(startedAt) || formatStreamDate(new Date()) || ``;
+}
+
+function offlineFooter(existingEmbed, endedAt = new Date()) {
+	const previousFooter = existingEmbed?.footer?.text || ``;
+	const hasRecordedEnd = (existingEmbed?.fields || []).some(field => field.name === `Ended`);
+	// A replay may arrive on a later poll. Keep the date recorded by the first
+	// offline edit rather than shifting it across midnight while waiting for a VoD.
+	if (hasRecordedEnd && previousFooter) {
+		return previousFooter;
+	}
+	if (/^Started .+?\. Stream ended .+\.$/u.test(previousFooter)) {
 		return previousFooter;
 	}
 
-	const endedText = `Stream ended ${formatStreamTime(new Date())}.`;
-	if (!previousFooter) {
-		return endedText;
+	const startDate = extractStartDate(existingEmbed);
+	const endDate = formatStreamDate(endedAt);
+	if (startDate && endDate && startDate !== endDate) {
+		return `${startDate} – ${endDate}`;
 	}
-	if (/Last edited .+\.$/u.test(previousFooter)) {
-		return previousFooter.replace(/Last edited .+\.$/u, endedText);
-	}
-	return `${previousFooter} ${endedText}`;
+	return endDate || startDate || previousFooter || ``;
 }
 
 function vodWaitExpired(endedAt, now = new Date()) {
 	const endedTime = new Date(endedAt).getTime();
 	return Number.isFinite(endedTime) && now.getTime() - endedTime >= VOD_WAIT_MS;
+}
+
+function configuredProviderUsername(chan, provider) {
+	const normalizedProvider = String(provider || ``).toLowerCase();
+	const override = normalizedProvider === `twitch` ?
+		chan?.twitchUsername :
+		(normalizedProvider === `kick` ? chan?.kickUsername : null);
+	const raw = String(override || chan?.channelName || ``).trim().toLowerCase();
+	return STREAM_HANDLE_PATTERN.test(raw) ? raw : null;
 }
 
 function groupChannels(channels) {
@@ -81,12 +243,19 @@ function groupChannels(channels) {
 }
 
 async function loadState() {
-	const [servers, channels] = await Promise.all([
-		Servers.findAll({ raw: true }),
-		Channels.findAll({ raw: true }),
-	]);
+	// Exclude servers Hachi has left (during their 7-day retention window) so
+	// stream polls neither query provider APIs for them nor log missing channels.
+	const servers = await Servers.findAll({ raw: true, where: { leftAt: null } });
+	const activeGuildIds = [...new Set(servers.map(server => server.guildId).filter(Boolean))];
+	const channels = activeGuildIds.length ?
+		await Channels.findAll({ raw: true, where: { guildId: { [Op.in]: activeGuildIds } } }) :
+		[];
 	const validChannels = channels.filter(
-		c => c.channelName && /^[a-z0-9_-]+$/u.test(c.channelName),
+		c => c.channelName && (
+			STREAM_HANDLE_PATTERN.test(c.channelName) ||
+			configuredProviderUsername(c, `twitch`) ||
+			configuredProviderUsername(c, `kick`)
+		),
 	);
 
 	return {
@@ -141,6 +310,132 @@ async function fetchMessage(discordChannel, messageId) {
 	}
 }
 
+function safeHttpUrl(value) {
+	if (typeof value !== `string` || !value.trim()) {
+		return null;
+	}
+	try {
+		const parsed = new URL(value.trim());
+		return parsed.protocol === `http:` || parsed.protocol === `https:` ? parsed.toString() : null;
+	} catch {
+		return null;
+	}
+}
+
+function extractMessageButtons(components) {
+	if (!Array.isArray(components)) {
+		return [];
+	}
+	const buttons = [];
+	for (const row of components) {
+		const rawRow = typeof row?.toJSON === `function` ? row.toJSON() : row;
+		for (const item of rawRow?.components || []) {
+			const rawItem = typeof item?.toJSON === `function` ? item.toJSON() : item;
+			if (rawItem) {
+				buttons.push({
+					label: rawItem.label || null,
+					url: safeHttpUrl(rawItem.url),
+				});
+			}
+		}
+	}
+	return buttons;
+}
+
+function extractDiscordUrl(message) {
+	const button = extractMessageButtons(message?.components).find(
+		item => item.label === `Join Discord` && item.url,
+	);
+	if (button) {
+		return button.url;
+	}
+	// Fall back to legacy embeds so alerts sent before link buttons keep their
+	// Discord invite when edited to offline or updated with a VoD.
+	const legacyField = (message?.embeds?.[0]?.fields || []).find(field => field.name === `Discord Server`)?.value;
+	const match = typeof legacyField === `string` ? /\((https?:\/\/[^)\s]+)\)/iu.exec(legacyField) : null;
+	return match ? safeHttpUrl(match[1]) : null;
+}
+
+function findMessageVodUrl(message, provider) {
+	const vodLabel = `Watch ${provider} VoD`;
+	const button = extractMessageButtons(message?.components).find(
+		item => item.label === vodLabel && item.url,
+	);
+	if (button) {
+		return button.url;
+	}
+	const embed = message?.embeds?.[0];
+	const legacyField = (embed?.fields || []).find(field => field.name === provider)?.value;
+	const legacyMatch = typeof legacyField === `string` ? /^\[Watch VoD\]\((https?:\/\/[^)\s]+)\)$/iu.exec(legacyField.trim()) : null;
+	if (legacyMatch) {
+		return safeHttpUrl(legacyMatch[1]);
+	}
+	if (String(provider || ``).toLowerCase() === `kick`) {
+		const candidates = [
+			embed?.url,
+			...(embed?.fields || []).map(field => field.value),
+		].filter(Boolean);
+		const kickMatch = candidates
+			.map(value => String(value).match(/https?:\/\/(?:www\.)?kick\.com\/[^\s)\]]+\/videos\/[A-Za-z0-9_-]+/iu)?.[0])
+			.find(Boolean);
+		if (kickMatch) {
+			return safeHttpUrl(kickMatch);
+		}
+	}
+	return null;
+}
+
+function isVodUnavailable(embed, provider) {
+	return (embed?.fields || []).some(
+		field => (field.name === `Replay` || field.name === provider) && field.value === `No VoD available`,
+	);
+}
+
+function isAwaitingVod(embed, provider) {
+	return (embed?.fields || []).some(
+		field => (field.name === `Replay` || field.name === provider) && field.value === `Fetching VoD...`,
+	);
+}
+
+function buildStreamComponents({ primaryLabel = null, primaryUrl = null, discordUrl = null } = {}) {
+	const buttons = [];
+	const safePrimaryUrl = safeHttpUrl(primaryUrl);
+	if (primaryLabel && safePrimaryUrl) {
+		buttons.push(
+			new ButtonBuilder()
+				.setLabel(primaryLabel)
+				.setStyle(ButtonStyle.Link)
+				.setURL(safePrimaryUrl),
+		);
+	}
+	const safeDiscordUrl = safeHttpUrl(discordUrl);
+	if (safeDiscordUrl) {
+		buttons.push(
+			new ButtonBuilder()
+				.setLabel(`Join Discord`)
+				.setStyle(ButtonStyle.Link)
+				.setURL(safeDiscordUrl),
+		);
+	}
+	return buttons.length ? [new ActionRowBuilder().addComponents(buttons)] : [];
+}
+
+function liveComponents({ provider, url, discordUrl = null }) {
+	return buildStreamComponents({
+		primaryLabel: `Watch ${provider}`,
+		primaryUrl: url,
+		discordUrl,
+	});
+}
+
+function offlineComponents({ provider, vodUrl = null, discordUrl = null }) {
+	return buildStreamComponents({
+		primaryLabel: vodUrl ? `Watch ${provider} VoD` : null,
+		primaryUrl: vodUrl,
+		discordUrl,
+	});
+}
+
 function comparableImageUrl(value) {
 	if (!value) {
 		return null;
@@ -156,7 +451,7 @@ function comparableImageUrl(value) {
 	}
 }
 
-function comparableLiveEmbed(embed) {
+function comparableLiveEmbed(embed, { includeViewers = true } = {}) {
 	const data = typeof embed?.toJSON === `function` ? embed.toJSON() : embed;
 	if (!data) {
 		return null;
@@ -166,19 +461,35 @@ function comparableLiveEmbed(embed) {
 		description: data.description || null,
 		url: data.url || null,
 		color: data.color ?? null,
-		fields: (data.fields || []).map(field => ({
-			name: field.name,
-			value: field.value,
-			inline: Boolean(field.inline),
-		})),
+		fields: (data.fields || [])
+			.filter(field => includeViewers || field.name !== `Viewers`)
+			.map(field => ({
+				name: field.name,
+				value: field.value,
+				inline: Boolean(field.inline),
+			})),
 		thumbnail: comparableImageUrl(data.thumbnail?.url),
 		image: comparableImageUrl(data.image?.url),
-		// Preserve a corrected start time while ignoring the changing edit time.
-		startedAt: data.footer?.text?.split(`. Last edited `)[0] || null,
+		// Preserve the date (or legacy start footer) while ignoring legacy edit times.
+		footer: data.footer?.text?.split(`. Last edited `)[0] || null,
 	};
 }
 
-async function syncMessage({ discordChannel, messageId, shouldEdit, content, embed, allowedRoleId, onSend }) {
+function comparableComponents(components) {
+	return extractMessageButtons(components);
+}
+
+async function syncMessage({
+	discordChannel,
+	messageId,
+	shouldEdit,
+	content,
+	embed,
+	components = [],
+	allowedRoleId,
+	onSend,
+	now = Date.now(),
+}) {
 	// Provider text can contain Discord mention syntax. Only the configured
 	// notification role may ping when an alert is sent or refreshed.
 	const allowedMentions = { parse: [], roles: allowedRoleId ? [allowedRoleId] : [] };
@@ -187,18 +498,36 @@ async function syncMessage({ discordChannel, messageId, shouldEdit, content, emb
 		const existingMessage = await fetchMessage(discordChannel, messageId);
 		if (existingMessage) {
 			// Keep the one-minute provider poll accurate without a Discord write when
-			// title, viewer count, category, role, and other visible fields are unchanged.
+			// visible fields are unchanged, and throttle viewer-count-only edits.
 			const sameContent = existingMessage.content === content;
-			const sameEmbed = JSON.stringify(comparableLiveEmbed(existingMessage.embeds?.[0])) ===
-				JSON.stringify(comparableLiveEmbed(embed));
-			if (!sameContent || !sameEmbed) {
-				await existingMessage.edit({ content, embeds: [embed], allowedMentions });
+			const sameComponents = JSON.stringify(comparableComponents(existingMessage.components)) ===
+				JSON.stringify(comparableComponents(components));
+			const sameNonViewerEmbed = JSON.stringify(comparableLiveEmbed(existingMessage.embeds?.[0], { includeViewers: false })) ===
+				JSON.stringify(comparableLiveEmbed(embed, { includeViewers: false }));
+			const sameFullEmbed = sameNonViewerEmbed &&
+				JSON.stringify(comparableLiveEmbed(existingMessage.embeds?.[0], { includeViewers: true })) ===
+				JSON.stringify(comparableLiveEmbed(embed, { includeViewers: true }));
+			const requiresImmediateEdit = !sameContent || !sameComponents || !sameNonViewerEmbed;
+
+			if (requiresImmediateEdit) {
+				await existingMessage.edit({ content, embeds: [embed], components, allowedMentions });
+				rememberLiveEditTimestamp(existingMessage.id, now);
+			} else if (!sameFullEmbed) {
+				const lastEditedAt = lastLiveEditTimestamps.get(existingMessage.id) ??
+					existingMessage.editedTimestamp ??
+					existingMessage.createdTimestamp ??
+					0;
+				if (!lastEditedAt || (now - lastEditedAt) >= VIEWER_ONLY_EDIT_INTERVAL_MS) {
+					await existingMessage.edit({ content, embeds: [embed], components, allowedMentions });
+					rememberLiveEditTimestamp(existingMessage.id, now);
+				}
 			}
 			return existingMessage;
 		}
 	}
 
-	const message = await discordChannel.send({ content, embeds: [embed], allowedMentions });
+	const message = await discordChannel.send({ content, embeds: [embed], components, allowedMentions });
+	rememberLiveEditTimestamp(message.id, now);
 	try {
 		await onSend(message);
 	} catch (err) {
@@ -223,20 +552,7 @@ function streamViewerCount(value) {
 	return Number.isSafeInteger(count) && count >= 0 ? count : 0;
 }
 
-function safeHttpUrl(value) {
-	if (typeof value !== `string` || !value.trim()) {
-		return null;
-	}
-	try {
-		const parsed = new URL(value.trim());
-		return parsed.protocol === `http:` || parsed.protocol === `https:` ? parsed.toString() : null;
-	} catch {
-		return null;
-	}
-}
-
 function liveEmbed({
-	provider,
 	color,
 	name,
 	title,
@@ -245,11 +561,8 @@ function liveEmbed({
 	viewers,
 	thumbnail,
 	image,
-	discordUrl,
 	startedAt,
-	discordInline = false,
 }) {
-	const safeDiscordUrl = safeHttpUrl(discordUrl);
 	const fields = [
 		{
 			name: `Playing`,
@@ -262,26 +575,23 @@ function liveEmbed({
 			inline: true,
 		},
 		{
-			name: provider,
-			value: `[Watch stream](${url})`,
+			name: `Started`,
+			value: formatDiscordTime(startedAt),
+			inline: false,
 		},
 	];
-
-	if (safeDiscordUrl) {
-		fields.push({
-			name: `Discord Server`,
-			value: `[Join here](${safeDiscordUrl})`,
-			inline: discordInline,
-		});
-	}
 
 	const embed = new EmbedBuilder()
 		.setTitle(`${String(name || `Streamer`).slice(0, 220)} is now live`)
 		.setDescription(String(title || `Live now`).slice(0, 4096))
 		.setURL(url)
 		.setColor(color)
-		.setFields(fields)
-		.setFooter({ text: liveFooter(startedAt) });
+		.setFields(fields);
+
+	const footerText = liveFooter(startedAt);
+	if (footerText) {
+		embed.setFooter({ text: footerText });
+	}
 
 	const safeThumb = safeHttpUrl(thumbnail);
 	if (safeThumb) {
@@ -297,61 +607,99 @@ function liveEmbed({
 }
 
 // One embed shape serves the pending, linked, and unavailable replay states.
-// Keep the recorded end footer stable as the provider field changes.
-function offlineEmbed({ provider, existingEmbed, vodUrl, imageUrl, vodUnavailable = false }) {
+// Keep the recorded Started/Ended fields and date footer stable across VoD retries.
+function offlineEmbed({ provider, existingEmbed, vodUrl, imageUrl, vodUnavailable = false, endedAt = new Date() }) {
 	const embed = existingEmbed ?
 		EmbedBuilder.from(existingEmbed) :
 		new EmbedBuilder();
-	const existingFields = existingEmbed?.fields?.length ?
-		existingEmbed.fields :
-		[{ name: provider, value: `Fetching VoD...` }];
-	let vodFieldValue = `Fetching VoD...`;
-	if (vodUrl) {
-		vodFieldValue = `[Watch VoD](${vodUrl})`;
-	} else if (vodUnavailable) {
-		vodFieldValue = `No VoD available`;
-	}
-	const fields = existingFields.map(field => {
-		if (field.name === provider) {
-			return {
-				name: provider,
-				value: vodFieldValue,
-				inline: field.inline,
-			};
-		}
+	const rawExistingFields = existingEmbed?.fields || [];
+	const preservedEndedField = rawExistingFields.find(field => field.name === `Ended`);
+	const fields = rawExistingFields
+		.filter(field => ![provider, `Discord Server`, `Ended`, `Replay`].includes(field.name))
+		.map(field => ({
+			name: field.name,
+			value: field.value,
+			inline: Boolean(field.inline),
+		}));
 
-		return field;
-	});
-	if (!fields.some(field => field.name === provider)) {
-		fields.push({ name: provider, value: vodFieldValue });
+	if (!fields.some(field => field.name === `Started`)) {
+		const legacyStartLabel = extractLegacyStartLabel(existingEmbed);
+		const legacyStartUnix = legacyStartLabel ? toUnixSeconds(legacyStartLabel) : null;
+		if (legacyStartUnix !== null) {
+			fields.push({
+				name: `Started`,
+				value: `<t:${legacyStartUnix}:t>`,
+				inline: false,
+			});
+		}
 	}
+
+	fields.push(preservedEndedField ?
+		{
+			name: `Ended`,
+			value: preservedEndedField.value,
+			inline: false,
+		} :
+		{
+			name: `Ended`,
+			value: formatDiscordTime(endedAt),
+			inline: false,
+		});
+
+	if (!vodUrl) {
+		fields.push({
+			name: `Replay`,
+			value: vodUnavailable ? `No VoD available` : `Fetching VoD...`,
+			inline: false,
+		});
+	}
+
 	const title = existingEmbed?.title ?
 		existingEmbed.title.replace(`is now live`, `was live`) :
 		`${provider} stream was live`;
-	const footerText = offlineFooter(existingEmbed);
+	const footerText = offlineFooter(existingEmbed, endedAt);
 
 	embed
 		.setTitle(title)
-		.setURL(vodUrl || null)
+		.setURL(safeHttpUrl(vodUrl) || null)
 		.setFields(fields)
-		.setFooter({ text: footerText })
-		.setImage(imageUrl || null);
+		.setImage(safeHttpUrl(imageUrl) || null);
+
+	if (footerText) {
+		embed.setFooter({ text: footerText });
+	}
 
 	return embed;
 }
 
 module.exports = {
+	OFFLINE_GRACE_MS,
+	clearOfflineGrace,
+	configuredProviderUsername,
+	consumeOfflineGrace,
+	extractDiscordUrl,
+	extractStartLabel,
+	extractStartUnix,
 	fetchMessage,
+	findMessageVodUrl,
+	formatDiscordTime,
+	formatStreamDate,
 	formatStreamTime,
 	groupChannels,
+	isAwaitingVod,
+	isVodUnavailable,
+	liveComponents,
 	liveEmbed,
 	loadState,
 	notificationRoleId,
+	offlineComponents,
 	offlineEmbed,
 	roleMention,
+	shouldDelayOfflineEnd,
 	streamCategory,
 	streamViewerCount,
 	syncMessage,
 	targetChannel,
+	toUnixSeconds,
 	vodWaitExpired,
 };

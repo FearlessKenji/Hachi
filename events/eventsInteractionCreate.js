@@ -55,7 +55,14 @@ module.exports = {
 		// Discord expects an autocomplete response, not a normal slash reply.
 		if (interaction.isAutocomplete()) {
 			try {
-				await interaction.respond(autocompletes(interaction));
+				const command = interaction.client?.commands?.get?.(interaction.commandName);
+				// Prefer a command-owned autocomplete handler (e.g. /announce version)
+				// before falling back to the shared static autocomplete tables.
+				if (typeof command?.autocomplete === `function`) {
+					await command.autocomplete(interaction);
+				} else {
+					await interaction.respond(autocompletes(interaction));
+				}
 			} catch (err) {
 				if (isUnknownInteractionError(err)) {
 					warn(`Autocomplete interaction for ${interaction.commandName} expired before Hachi could respond.`);

@@ -42,6 +42,7 @@ const {
 	memberIsStaff,
 } = require(`../utils/modmail.js`);
 const { validateReleaseMetadata } = require(`./validateReleaseMetadata.js`);
+const interactionCreateEvent = require(`../events/eventsInteractionCreate.js`);
 const { createPendingSessionStore } = require(`../utils/pendingSessions.js`);
 
 function assert(condition, message) {
@@ -357,6 +358,266 @@ async function runSecurityReliabilityTests(test) {
 			ticketOverwrites.some(entry => entry.id === staffRoleId && entry.type === OverwriteType.Role && entry.allow?.includes(PermissionFlagsBits.ViewChannel)),
 			`Modmail ticket overwrites must allow ViewChannel for configured staff roles.`,
 		);
+	});
+
+	await test(`interaction router delegates command-level autocomplete handlers and falls back to shared choices`, async () => {
+		let delegatedChoices = null;
+		const customAutocompleteInteraction = {
+			client: {
+				commands: new Map([[`announce`, {
+					async autocomplete(interaction) {
+						await interaction.respond([{ name: `v3.15.2 - 2026-12-26`, value: `v3.15.2` }]);
+					},
+				}]]),
+			},
+			commandName: `announce`,
+			isAutocomplete: () => true,
+			respond: async choices => {
+				delegatedChoices = choices;
+			},
+		};
+		await interactionCreateEvent.execute(customAutocompleteInteraction);
+		assert(
+			Array.isArray(delegatedChoices) && delegatedChoices.length === 1 && delegatedChoices[0].value === `v3.15.2`,
+			`InteractionCreate should delegate to command.autocomplete when defined.`,
+		);
+
+		let fallbackChoices = null;
+		const sharedAutocompleteInteraction = {
+			client: { commands: new Map() },
+			commandName: `birthday`,
+			isAutocomplete: () => true,
+			options: { getFocused: () => ({ name: `month`, value: `dec` }) },
+			respond: async choices => {
+				fallbackChoices = choices;
+			},
+		};
+		await interactionCreateEvent.execute(sharedAutocompleteInteraction);
+		assert(
+			Array.isArray(fallbackChoices) && fallbackChoices.some(choice => choice.value === `December`),
+			`InteractionCreate should fall back to shared autocompletes when command.autocomplete is absent.`,
+		);
+	});
+
+	await test(`command UX improvements cover autocomplete, optional birthday defaults, timestamp follow-up, and Edit Rules`, async () => {
+		const {
+			BirthdayConfigs,
+			BirthdayUsers,
+			CommandMonitorWhitelists,
+			LinkBlockRules,
+			LinkFixRules,
+			LinkFixWhitelists,
+			RaidIncidents,
+			ReactionRoleMessages,
+		} = require(`../database/dbObjects.js`);
+		const freshRequire = relativePath => {
+			const resolved = require.resolve(relativePath);
+			delete require.cache[resolved];
+			return require(resolved);
+		};
+		const linksCommand = freshRequire(`../commands/globalCommands/admin/links.js`);
+		const securityCommand = freshRequire(`../commands/globalCommands/admin/security.js`);
+		const raidCommand = freshRequire(`../commands/globalCommands/admin/raid.js`);
+		const birthdayCommand = freshRequire(`../commands/globalCommands/utility/birthday.js`);
+		const timestampCommand = freshRequire(`../commands/globalCommands/utility/timestamp.js`);
+		const rulesCommand = freshRequire(`../commands/globalCommands/admin/rules.js`);
+		const editRulesCommand = freshRequire(`../commands/globalCommands/context/editRules.js`);
+
+		const originals = {
+			birthdayConfigFindOne: BirthdayConfigs.findOne,
+			birthdayUsersFindAll: BirthdayUsers.findAll,
+			birthdayUsersFindOne: BirthdayUsers.findOne,
+			commandWhitelistFindAll: CommandMonitorWhitelists.findAll,
+			linkBlockFindAll: LinkBlockRules.findAll,
+			linkFixFindAll: LinkFixRules.findAll,
+			linkWhitelistFindAll: LinkFixWhitelists.findAll,
+			raidIncidentsFindAll: RaidIncidents.findAll,
+			reactionRoleFindOne: ReactionRoleMessages.findOne,
+		};
+
+		try {
+			LinkFixRules.findAll = async () => [{ sourceDomain: `instagram.com`, targetDomain: `www.kkinstagram.com` }];
+			LinkBlockRules.findAll = async () => [{ domain: `spam.example`, isGenerated: false }];
+			LinkFixWhitelists.findAll = async () => [{ target: `instagram.com/streamer` }];
+			CommandMonitorWhitelists.findAll = async () => [{ label: `Wordle`, targetId: `123456789012345678` }];
+			RaidIncidents.findAll = async () => [{ id: 14, triggerType: `manual_quarantine`, startedAt: new Date(`2026-12-26T00:00:00Z`) }];
+			BirthdayConfigs.findOne = async () => ({ timezone: `UTC` });
+			BirthdayUsers.findOne = async () => ({ day: 25, month: 12, userId: `self-user` });
+			BirthdayUsers.findAll = async () => [];
+			ReactionRoleMessages.findOne = async () => null;
+
+			const managePerms = { has: flag => flag === PermissionFlagsBits.ManageGuild };
+			let choices = null;
+			await linksCommand.autocomplete({
+				guildId: `g1`,
+				memberPermissions: managePerms,
+				options: {
+					getFocused: () => ({ name: `source`, value: `insta` }),
+					getSubcommand: () => `remove`,
+					getSubcommandGroup: () => `fix`,
+				},
+				respond: async result => { choices = result; },
+			});
+			assert(choices?.length === 1 && choices[0].value === `instagram.com`, `/links fix remove autocomplete failed.`);
+
+			await linksCommand.autocomplete({
+				guildId: `g1`,
+				memberPermissions: managePerms,
+				options: {
+					getFocused: () => ({ name: `domain`, value: `spam` }),
+					getSubcommand: () => `remove`,
+					getSubcommandGroup: () => `block`,
+				},
+				respond: async result => { choices = result; },
+			});
+			assert(choices?.length === 1 && choices[0].value === `spam.example`, `/links block remove autocomplete failed.`);
+
+			await linksCommand.autocomplete({
+				guildId: `g1`,
+				memberPermissions: managePerms,
+				options: {
+					getFocused: () => ({ name: `url`, value: `streamer` }),
+					getSubcommand: () => `url`,
+					getSubcommandGroup: () => `whitelist`,
+				},
+				respond: async result => { choices = result; },
+			});
+			assert(choices?.length === 1 && choices[0].value === `instagram.com/streamer`, `/links whitelist url autocomplete failed.`);
+
+			await securityCommand.autocomplete({
+				guildId: `g1`,
+				memberPermissions: managePerms,
+				options: { getFocused: () => ({ name: `application_id`, value: `wordle` }) },
+				respond: async result => { choices = result; },
+			});
+			assert(choices?.length === 1 && choices[0].value === `123456789012345678`, `/security whitelist app autocomplete failed.`);
+
+			await raidCommand.autocomplete({
+				guildId: `g1`,
+				memberPermissions: managePerms,
+				options: { getFocused: () => ({ name: `id`, value: `14` }) },
+				respond: async result => { choices = result; },
+			});
+			assert(choices?.length === 1 && choices[0].value === 14 && choices[0].name.includes(`Manual Quarantine`) &&
+				choices[0].name.includes(`2026-12-26`), `/raid incident autocomplete failed.`);
+
+			let birthdayReply = null;
+			await birthdayCommand.execute({
+				guild: { id: `g1` },
+				options: {
+					getSubcommand: () => `view`,
+					getSubcommandGroup: () => null,
+					getUser: () => null,
+				},
+				reply: async payload => { birthdayReply = payload; },
+				user: { id: `self-user` },
+			});
+			assert(birthdayReply?.content?.includes(`Your birthday is December 25`), `/birthday view should default to the calling user.`);
+
+			let birthdayListReply = null;
+			await birthdayCommand.execute({
+				deferReply: async () => null,
+				editReply: async payload => { birthdayListReply = payload; },
+				guild: { id: `g1` },
+				options: {
+					getString: () => null,
+					getSubcommand: () => `list`,
+					getSubcommandGroup: () => null,
+				},
+			});
+			assert(birthdayListReply?.content?.startsWith(`No birthdays are set for `), `/birthday list should default to the current month.`);
+
+			// Confirming a past-date /timestamp should update the private confirmation and post publicly via followUp.
+			let confirmReply = null;
+			await timestampCommand.execute({
+				guild: { id: `g1` },
+				id: `ts-confirm-1`,
+				options: {
+					getString: name => ({ date: `1/1`, time: `12:00am`, timezone: `UTC`, title: `New Year` }[name]),
+				},
+				reply: async payload => { confirmReply = payload; },
+				user: { id: `u1` },
+			});
+			assert(confirmReply?.components?.length === 1, `/timestamp should prompt for confirmation on a past date this year.`);
+			let updatedPrompt = null;
+			let publicFollowUp = null;
+			await timestampCommand.handleComponent({
+				customId: `timestamp:ts-confirm-1:confirm`,
+				followUp: async payload => { publicFollowUp = payload; },
+				guild: { id: `g1` },
+				update: async payload => { updatedPrompt = payload; },
+				user: { id: `u1` },
+			});
+			assert(updatedPrompt?.content === `Timestamp posted.` && !publicFollowUp?.flags &&
+				publicFollowUp?.content?.includes(`**New Year**`),
+			`Confirmed /timestamp should post publicly via followUp rather than staying ephemeral.`);
+
+			// Edit Rules context menu should open a modal and edit the rules embed in place while preserving verification.
+			let shownModal = null;
+			const editedPayloads = [];
+			const rulesMessage = {
+				author: { id: `bot-1` },
+				channelId: `rules-chan`,
+				components: [],
+				edit: async payload => { editedPayloads.push(payload); },
+				embeds: [
+					{ color: 0x5865f2, description: `Old rule 1`, title: `Server Rules` },
+					{ color: 0x57f287, description: `React to verify`, title: `Server Access` },
+				],
+				id: `rules-msg-1`,
+			};
+			await editRulesCommand.execute({
+				client: { commands: new Map([[`rules`, rulesCommand]]), user: { id: `bot-1` } },
+				guild: { id: `g1` },
+				id: `edit-rules-1`,
+				memberPermissions: managePerms,
+				showModal: async modal => { shownModal = modal.toJSON(); },
+				targetMessage: rulesMessage,
+				user: { id: `mod-1` },
+			});
+			assert(shownModal?.custom_id === `rules:edit-rules-1:edit` && shownModal.components.length === 3,
+				`Edit Rules context menu did not open the 3-field edit modal.`);
+
+			let modalEditReply = null;
+			await rulesCommand.handleModalSubmit({
+				customId: `rules:edit-rules-1:edit`,
+				deferReply: async () => null,
+				editReply: async payload => { modalEditReply = payload; },
+				fields: {
+					getTextInputValue: key => ({ body: `Updated rule 1`, color: `#ff00aa`, title: `Updated Rules` }[key]),
+				},
+				guild: {
+					channels: {
+						fetch: async () => ({
+							id: `rules-chan`,
+							messages: { fetch: async () => rulesMessage },
+							send: async () => null,
+							toString: () => `<#rules-chan>`,
+						}),
+					},
+					id: `g1`,
+				},
+				memberPermissions: managePerms,
+				user: { id: `mod-1` },
+			});
+			assert(editedPayloads.length === 1 && editedPayloads[0].embeds.length === 2 &&
+				editedPayloads[0].embeds[0].toJSON().title === `Updated Rules` &&
+				editedPayloads[0].embeds[0].toJSON().description === `Updated rule 1` &&
+				editedPayloads[0].embeds[0].toJSON().color === 0xff00aa &&
+				editedPayloads[0].embeds[1].toJSON().title === `Server Access` &&
+				modalEditReply?.content?.includes(`#ff00aa`),
+			`Edit Rules modal did not update the rules embed in place while preserving the verification embed.`);
+		} finally {
+			BirthdayConfigs.findOne = originals.birthdayConfigFindOne;
+			BirthdayUsers.findAll = originals.birthdayUsersFindAll;
+			BirthdayUsers.findOne = originals.birthdayUsersFindOne;
+			CommandMonitorWhitelists.findAll = originals.commandWhitelistFindAll;
+			LinkBlockRules.findAll = originals.linkBlockFindAll;
+			LinkFixRules.findAll = originals.linkFixFindAll;
+			LinkFixWhitelists.findAll = originals.linkWhitelistFindAll;
+			RaidIncidents.findAll = originals.raidIncidentsFindAll;
+			ReactionRoleMessages.findOne = originals.reactionRoleFindOne;
+		}
 	});
 }
 

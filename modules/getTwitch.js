@@ -1,9 +1,10 @@
 // High-level Twitch notification loop.
 //
-// A channel row tracks its current live announcement. When that stream ends,
-// Hachi edits the message immediately and moves its replay lookup into
-// PendingStreamVods. Each cron tick retries those saved messages independently,
-// so a new broadcast cannot replace an older pending replay.
+// A channel row tracks its current live announcement. When that stream ends
+// (after a 90-second disconnect grace window), Hachi edits the message and
+// moves its replay lookup into PendingStreamVods. Each cron tick retries those
+// saved messages independently, so a new broadcast cannot replace an older
+// pending replay.
 const { Channels, PendingStreamVods } = require(`../database/dbObjects.js`);
 const { warn, error } = require(`../utils/writeLog.js`);
 const twitchChannel = require(`./twitchChannel.js`);
@@ -15,12 +16,24 @@ const { processReplayRows, selectReplayRows } = require(`./replayWorker.js`);
 const { noopProviderPollContext } = require(`./streamPollSupervisor.js`);
 const authTokens = require(`../auth/authTokens.js`);
 const {
+	OFFLINE_GRACE_MS,
+	clearOfflineGrace,
+	configuredProviderUsername,
+	consumeOfflineGrace,
+	extractDiscordUrl,
+	extractStartLabel,
+	extractStartUnix,
 	fetchMessage,
+	findMessageVodUrl,
+	isVodUnavailable,
+	liveComponents,
 	liveEmbed,
 	loadState,
 	notificationRoleId,
+	offlineComponents,
 	offlineEmbed,
 	roleMention,
+	shouldDelayOfflineEnd,
 	streamCategory,
 	streamViewerCount,
 	syncMessage,
@@ -34,14 +47,14 @@ let pendingReplayWork = null;
 let lastReplayRowId = 0;
 
 function hasCompletedTwitchVod(message) {
-	return message?.content === endedContent && message.embeds?.[0]?.fields?.some(field =>
-		field.name === provider && field.value?.startsWith(`[Watch VoD](`));
+	return message?.content === endedContent && Boolean(findMessageVodUrl(message, provider));
 }
 
 // First end the visible announcement, then persist its stream ID for later
 // replay lookup. Clear the channel's live ID only after the queue write succeeds.
 async function queueEndedTwitchMessage(chan, server, guild, client, twitchUser, twitchIdentity) {
 	if (!chan.twitchMessageId || !chan.twitchStreamId || !chan.twitchNotif) {
+		clearOfflineGrace(provider, chan.id);
 		return;
 	}
 
@@ -56,21 +69,26 @@ async function queueEndedTwitchMessage(chan, server, guild, client, twitchUser, 
 		const existingMessage = discordChannel.messages.cache.get(chan.twitchMessageId) ||
 			await discordChannel.messages.fetch(chan.twitchMessageId);
 		const existingEmbed = existingMessage.embeds[0];
-		const replayField = existingEmbed?.fields?.find(field => field.name === provider)?.value;
-		if (hasCompletedTwitchVod(existingMessage) || replayField === `No VoD available`) {
+		if (hasCompletedTwitchVod(existingMessage) || isVodUnavailable(existingEmbed, provider)) {
 			await Channels.update({ twitchStreamId: null }, { where: { id: chan.id } });
+			clearOfflineGrace(provider, chan.id);
 			return;
 		}
 
 		// Mark the stream ended before asking Twitch for its archive. A missing or
 		// delayed VoD must not leave the Discord announcement claiming it is live.
 		if (existingMessage.content !== endedContent || !existingEmbed?.title?.endsWith(`was live`)) {
+			const discordUrl = extractDiscordUrl(existingMessage) || chan.discordUrl;
 			const pendingEmbed = offlineEmbed({ provider, existingEmbed });
-			await existingMessage.edit({ content: endedContent, embeds: [pendingEmbed] });
+			const pendingComponents = offlineComponents({ provider, vodUrl: null, discordUrl });
+			await existingMessage.edit({
+				content: endedContent,
+				embeds: [pendingEmbed],
+				components: pendingComponents,
+			});
 		}
 
-		const startLabel = /^Started (.+?)\. (?:Last edited|Stream ended)/u
-			.exec(existingEmbed?.footer?.text || ``)?.[1] || null;
+		const startLabel = extractStartLabel(existingEmbed);
 		await PendingStreamVods.findCreateFind({
 			where: { messageId: chan.twitchMessageId },
 			defaults: {
@@ -80,7 +98,8 @@ async function queueEndedTwitchMessage(chan, server, guild, client, twitchUser, 
 				messageId: chan.twitchMessageId,
 				streamId: chan.twitchStreamId,
 				providerUserId: twitchUser?.id || twitchIdentity?.providerUserId || null,
-				providerName: twitchUser?.login || twitchIdentity?.currentName || chan.channelName,
+				providerName: twitchUser?.login || twitchIdentity?.currentName ||
+					configuredProviderUsername(chan, `twitch`) || chan.channelName,
 				startLabel,
 				endedAt: new Date(),
 			},
@@ -88,11 +107,13 @@ async function queueEndedTwitchMessage(chan, server, guild, client, twitchUser, 
 		// The queue now owns replay lookup for this announcement. Free the
 		// channel row so a subsequent live session can get a new message.
 		await Channels.update({ twitchStreamId: null }, { where: { id: chan.id } });
+		clearOfflineGrace(provider, chan.id);
 	} catch (err) {
 		// Only a confirmed deleted message ends retries. Permission and network
 		// failures must keep the saved stream ID for the next poll.
 		if (Number(err?.code) === 10008) {
 			await Channels.update({ twitchStreamId: null }, { where: { id: chan.id } });
+			clearOfflineGrace(provider, chan.id);
 			return;
 		}
 		throw err;
@@ -101,13 +122,15 @@ async function queueEndedTwitchMessage(chan, server, guild, client, twitchUser, 
 
 async function finishUnavailableTwitchVod(pending, existingMessage) {
 	// A six-hour wait is measured from the first confirmed offline edit. Keep its
-	// footer timestamp while replacing the pending label and retiring the row.
+	// Ended field and date footer while replacing the pending label and retiring the row.
+	const discordUrl = extractDiscordUrl(existingMessage);
 	const embed = offlineEmbed({
 		provider,
 		existingEmbed: existingMessage.embeds[0],
 		vodUnavailable: true,
 	});
-	await existingMessage.edit({ content: endedContent, embeds: [embed] });
+	const components = offlineComponents({ provider, vodUrl: null, discordUrl });
+	await existingMessage.edit({ content: endedContent, embeds: [embed], components });
 	await PendingStreamVods.destroy({ where: { id: pending.id } });
 }
 
@@ -124,8 +147,7 @@ async function processPendingTwitchVod(pending, client, twitchAuthToken, vodLook
 			await PendingStreamVods.destroy({ where: { id: pending.id } });
 			return;
 		}
-		const replayField = existingMessage.embeds[0]?.fields?.find(field => field.name === provider)?.value;
-		if (hasCompletedTwitchVod(existingMessage) || replayField === `No VoD available`) {
+		if (hasCompletedTwitchVod(existingMessage) || isVodUnavailable(existingMessage.embeds[0], provider)) {
 			await PendingStreamVods.destroy({ where: { id: pending.id } });
 			return;
 		}
@@ -175,13 +197,15 @@ async function processPendingTwitchVod(pending, client, twitchAuthToken, vodLook
 		const imageUrl = vod.thumbnail_url ?
 			vod.thumbnail_url.replace(`%{width}`, `640`).replace(`%{height}`, `360`) :
 			null;
+		const discordUrl = extractDiscordUrl(existingMessage);
 		const embed = offlineEmbed({
 			provider,
 			existingEmbed: existingMessage.embeds[0],
 			vodUrl: vod.url,
 			imageUrl,
 		});
-		await existingMessage.edit({ content: endedContent, embeds: [embed] });
+		const components = offlineComponents({ provider, vodUrl: vod.url, discordUrl });
+		await existingMessage.edit({ content: endedContent, embeds: [embed], components });
 		await PendingStreamVods.destroy({ where: { id: pending.id } });
 	} catch (err) {
 		if (Number(err?.code) === 10008 || Number(err?.code) === 10003) {
@@ -207,12 +231,16 @@ async function processPendingTwitchVods(client, twitchAuthToken) {
 /**
  * Main Twitch monitoring loop
  * - Loads servers + channels
- * - Normalizes channel names once
+ * - Resolves per-platform usernames and stable provider IDs
  * - Groups channels by guild for fast lookup
  * - Fetches Twitch data once globally
- * - Processes Discord updates per server
+ * - Processes Discord updates per server with a 90-second disconnect grace window
  */
-async function getTwitch(client, pollContext = noopProviderPollContext) {
+async function getTwitch(
+	client,
+	pollContext = noopProviderPollContext,
+	{ now = Date.now(), offlineGraceMs = OFFLINE_GRACE_MS } = {},
+) {
 	const { twitchAuthToken } = authTokens.getAuthTokens();
 	await pollContext.stage(`database-state`);
 	const { servers, channels, channelsByGuild } = await loadState();
@@ -244,7 +272,10 @@ async function getTwitch(client, pollContext = noopProviderPollContext) {
 		// Once a row is bound to an ID, an unavailable lookup must not make a
 		// recycled old login appear to be the same broadcaster.
 		if (user || !identityMap.get(chan.id)?.providerUserId) {
-			loginsByChannel.set(chan.id, user?.login.toLowerCase() || chan.channelName);
+			const login = user?.login.toLowerCase() || configuredProviderUsername(chan, `twitch`);
+			if (login) {
+				loginsByChannel.set(chan.id, login);
+			}
 		}
 	}
 
@@ -287,6 +318,10 @@ async function getTwitch(client, pollContext = noopProviderPollContext) {
 			}
 
 			if (!streamInfo) {
+				if (chan.twitchMessageId && chan.twitchStreamId &&
+					shouldDelayOfflineEnd(provider, chan.id, chan.twitchMessageId, { now, graceMs: offlineGraceMs })) {
+					return;
+				}
 				try {
 					await queueEndedTwitchMessage(chan, server, guild, client, twitchUser, identityMap.get(chan.id));
 				} catch (err) {
@@ -295,7 +330,14 @@ async function getTwitch(client, pollContext = noopProviderPollContext) {
 				return;
 			}
 			liveCount += 1;
-			if (chan.twitchStreamId && chan.twitchStreamId !== streamInfo.id) {
+
+			const reconnectedWithinGrace = Boolean(
+				chan.twitchMessageId &&
+				chan.twitchStreamId &&
+				consumeOfflineGrace(provider, chan.id, chan.twitchMessageId, { now, graceMs: offlineGraceMs }),
+			);
+
+			if (chan.twitchStreamId && chan.twitchStreamId !== streamInfo.id && !reconnectedWithinGrace) {
 				// A stream can end and restart between polls. Save the prior message
 				// for replay retries before replacing this channel's tracked stream.
 				try {
@@ -335,8 +377,18 @@ async function getTwitch(client, pollContext = noopProviderPollContext) {
 			const streamTitle = typeof streamInfo.title === `string` && streamInfo.title.trim() ?
 				streamInfo.title :
 				`Live now`;
+
+			let startedAt = streamInfo.started_at;
+			if (reconnectedWithinGrace && chan.twitchMessageId) {
+				// Keep the original Started time when reusing an alert after a brief drop.
+				const priorMessage = await fetchMessage(discordChannel, chan.twitchMessageId).catch(() => null);
+				const priorStartUnix = extractStartUnix(priorMessage?.embeds?.[0]);
+				if (priorStartUnix !== null) {
+					startedAt = new Date(priorStartUnix * 1000);
+				}
+			}
+
 			const sendEmbed = liveEmbed({
-				provider,
 				color: 0x9146FF,
 				name: displayName,
 				title: streamTitle,
@@ -345,26 +397,42 @@ async function getTwitch(client, pollContext = noopProviderPollContext) {
 				viewers: viewerCount,
 				thumbnail: profileImageUrl,
 				image: `https://static-cdn.jtvnw.net/previews-ttv/live_user_${broadcasterLogin}-640x360.jpg?cacheBypass=${Date.now()}`,
+				startedAt,
+			});
+			const sendComponents = liveComponents({
+				provider,
+				url: streamUrl,
 				discordUrl: chan.discordUrl,
-				startedAt: streamInfo.started_at,
 			});
 			const allowedRoleId = notificationRoleId(chan, server, `selfTwitchRoleId`);
 			const roleText = roleMention(chan, server, `selfTwitchRoleId`);
 			const content = `${roleText}${displayName} just went live on Twitch streaming ${categoryName}!`;
+			const shouldEdit = chan.twitchStreamId === streamInfo.id || reconnectedWithinGrace;
 
 			try {
-				await syncMessage({
+				const syncedMessage = await syncMessage({
 					discordChannel,
 					messageId: chan.twitchMessageId,
-					shouldEdit: chan.twitchStreamId === streamInfo.id,
+					shouldEdit,
 					content,
 					embed: sendEmbed,
+					components: sendComponents,
 					allowedRoleId,
+					now,
 					onSend: message => Channels.update(
 						{ twitchMessageId: message.id, twitchStreamId: streamInfo.id },
 						{ where: { id: chan.id } },
 					),
 				});
+				if (reconnectedWithinGrace && syncedMessage?.id === chan.twitchMessageId &&
+					chan.twitchStreamId !== streamInfo.id) {
+					// Track the reconnected stream ID so subsequent polls stay on this
+					// alert and the eventual VoD lookup targets the post-reconnect broadcast.
+					await Channels.update(
+						{ twitchStreamId: streamInfo.id },
+						{ where: { id: chan.id } },
+					);
+				}
 				notificationCount += 1;
 			} catch (err) {
 				errorCount += 1;

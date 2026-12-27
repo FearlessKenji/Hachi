@@ -19,12 +19,14 @@ const { normalizeColorInput, supportedColorText } = require(`../../../utils/colo
 const { RULES_VERIFICATION_EMOJI } = require(`../../../utils/rulesVerification.js`);
 const { roleIsAssignable } = require(`../../../utils/reactionRoles.js`);
 const { requireManageServer } = require(`../../../utils/commandPermissions.js`);
+const { createPendingSessionStore } = require(`../../../utils/pendingSessions.js`);
 const { error } = require(`../../../utils/writeLog.js`);
 
-const pendingRules = new Map();
 const PENDING_RULES_TTL_MS = 15 * 60 * 1000;
+const pendingRules = createPendingSessionStore({ ttlMs: PENDING_RULES_TTL_MS });
 const RULES_TITLE_INPUT_ID = `title`;
 const RULES_BODY_INPUT_ID = `body`;
+const RULES_COLOR_INPUT_ID = `color`;
 const RULES_VERIFICATION_COLOR = 0x57f287;
 const DEFAULT_RULES_TITLE = `Server Rules`;
 const DEFAULT_RULES_BODY = `Please read and understand the following:
@@ -43,34 +45,27 @@ function hasPermission(interaction, permission) {
 }
 
 function clearPendingRules(setupId) {
-	const pending = pendingRules.get(setupId);
-
-	if (pending?.timeout) {
-		clearTimeout(pending.timeout);
-	}
-
 	pendingRules.delete(setupId);
 }
 
 function trackPendingRules(setupId, pending) {
-	const timeout = setTimeout(() => {
-		pendingRules.delete(setupId);
-	}, PENDING_RULES_TTL_MS);
-
-	pendingRules.set(setupId, {
-		...pending,
-		timeout,
-	});
+	pendingRules.set(setupId, pending);
 }
 
-function buildRulesModal(setupId) {
+function buildRulesModal(setupId, {
+	action = `post`,
+	body = DEFAULT_RULES_BODY,
+	colorHex = null,
+	modalTitle = `Post Rules`,
+	title = DEFAULT_RULES_TITLE,
+} = {}) {
 	const titleInput = new TextInputBuilder()
 		.setCustomId(RULES_TITLE_INPUT_ID)
 		.setLabel(`Rules title`)
 		.setStyle(TextInputStyle.Short)
 		.setRequired(true)
 		.setMaxLength(256)
-		.setValue(DEFAULT_RULES_TITLE);
+		.setValue(String(title || DEFAULT_RULES_TITLE).slice(0, 256));
 
 	const bodyInput = new TextInputBuilder()
 		.setCustomId(RULES_BODY_INPUT_ID)
@@ -78,15 +73,30 @@ function buildRulesModal(setupId) {
 		.setStyle(TextInputStyle.Paragraph)
 		.setRequired(true)
 		.setMaxLength(4000)
-		.setValue(DEFAULT_RULES_BODY);
+		.setValue(String(body || DEFAULT_RULES_BODY).slice(0, 4000));
+
+	const rows = [
+		new ActionRowBuilder().addComponents(titleInput),
+		new ActionRowBuilder().addComponents(bodyInput),
+	];
+
+	if (action === `edit`) {
+		const colorInput = new TextInputBuilder()
+			.setCustomId(RULES_COLOR_INPUT_ID)
+			.setLabel(`Embed color (name or #hex, optional)`)
+			.setStyle(TextInputStyle.Short)
+			.setRequired(false)
+			.setMaxLength(32);
+		if (colorHex) {
+			colorInput.setValue(colorHex);
+		}
+		rows.push(new ActionRowBuilder().addComponents(colorInput));
+	}
 
 	return new ModalBuilder()
-		.setCustomId(`rules:${setupId}:post`)
-		.setTitle(`Post Rules`)
-		.addComponents(
-			new ActionRowBuilder().addComponents(titleInput),
-			new ActionRowBuilder().addComponents(bodyInput),
-		);
+		.setCustomId(`rules:${setupId}:${action}`)
+		.setTitle(modalTitle)
+		.addComponents(rows);
 }
 
 function buildRulesEmbed(title, body, color) {
@@ -293,10 +303,78 @@ async function postRulesFromModal(interaction, pending) {
 	});
 }
 
+async function startEditFromContext(interaction, targetMessage) {
+	const rulesEmbed = targetMessage.embeds?.[0];
+	const currentColor = Number.isInteger(rulesEmbed?.color) ? rulesEmbed.color : 0x5865f2;
+	const setupId = interaction.id;
+
+	trackPendingRules(setupId, {
+		channelId: targetMessage.channelId,
+		color: currentColor,
+		guildId: interaction.guild.id,
+		messageId: targetMessage.id,
+		userId: interaction.user.id,
+	});
+
+	await interaction.showModal(buildRulesModal(setupId, {
+		action: `edit`,
+		body: rulesEmbed?.description || DEFAULT_RULES_BODY,
+		colorHex: formatHexColor(currentColor),
+		modalTitle: `Edit Rules`,
+		title: rulesEmbed?.title || DEFAULT_RULES_TITLE,
+	}));
+}
+
+async function editRulesFromModal(interaction, pending) {
+	const title = interaction.fields.getTextInputValue(RULES_TITLE_INPUT_ID).trim();
+	const body = interaction.fields.getTextInputValue(RULES_BODY_INPUT_ID).trim();
+	const rawColor = interaction.fields.getTextInputValue(RULES_COLOR_INPUT_ID)?.trim() || ``;
+
+	if (!title || !body) {
+		await interaction.reply({
+			content: `Rules title and body are required.`,
+			flags: MessageFlags.Ephemeral,
+		});
+		return;
+	}
+
+	let nextColor = pending.color;
+	if (rawColor) {
+		const colorResult = normalizeColorInput(rawColor);
+		if (!colorResult) {
+			await interaction.reply({
+				content: `I do not recognize that color. ${supportedColorText()}`,
+				flags: MessageFlags.Ephemeral,
+			});
+			return;
+		}
+		nextColor = colorResult.color;
+	}
+
+	await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+	const channel = await getTargetChannel(interaction, pending);
+	const message = await channel.messages.fetch(pending.messageId).catch(() => null);
+	if (!message) {
+		throw new Error(`The rules message could not be found in ${channel}.`);
+	}
+
+	// Preserve any secondary embeds (such as the Server Access verification embed)
+	// and existing message reactions when updating the rules text in place.
+	const preservedEmbeds = (message.embeds || []).slice(1).map(embed => EmbedBuilder.from(embed));
+	await message.edit({
+		embeds: [buildRulesEmbed(title, body, nextColor), ...preservedEmbeds],
+	});
+
+	await interaction.editReply({
+		content: `Rules updated in ${channel} with color ${formatHexColor(nextColor)}.`,
+	});
+}
+
 async function handleModalSubmit(interaction) {
 	const [, setupId, action] = interaction.customId.split(`:`);
 
-	if (action !== `post`) {
+	if (action !== `post` && action !== `edit`) {
 		return;
 	}
 
@@ -307,14 +385,19 @@ async function handleModalSubmit(interaction) {
 	}
 
 	try {
-		await postRulesFromModal(interaction, pending);
+		if (action === `edit`) {
+			await editRulesFromModal(interaction, pending);
+		} else {
+			await postRulesFromModal(interaction, pending);
+		}
 		clearPendingRules(setupId);
 	} catch (err) {
-		error(`Failed to post rules:`, err);
+		const verb = action === `edit` ? `edit` : `post`;
+		error(`Failed to ${verb} rules:`, err);
 		clearPendingRules(setupId);
 
 		const payload = {
-			content: `Failed to post rules: ${err.message}`,
+			content: `Failed to ${verb} rules: ${err.message}`,
 			flags: MessageFlags.Ephemeral,
 		};
 
@@ -386,4 +469,5 @@ module.exports = {
 	},
 
 	handleModalSubmit,
+	startEditFromContext,
 };

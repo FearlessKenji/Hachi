@@ -4,6 +4,28 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
+# v3.16.0 - 2026-12-27
+
+### Stream Notifications
+
+- `/stream add` now accepts optional `twitch` and `kick` usernames when a streamer uses different handles across platforms (re-linking automatically if you update a username while editing), and both `/stream add` and `/stream remove` now offer autocomplete for saved entries (including renamed handles).
+- Stream alerts now use link buttons (`Watch Twitch` / `Watch Kick`, `Watch Twitch VoD` / `Watch Kick VoD`, and `Join Discord` when a Discord invite is set) and show `Started` / `Ended` as localized Discord timestamps in the embed with the date in the footer.
+- Added a 90-second disconnect grace period on both Twitch and Kick so brief drops reconnect cleanly on the existing live alert instead of marking the stream ended and sending a duplicate ping.
+- Fixed Kick VoD link retrieval after streams end so ended Kick announcements update with the replay button and thumbnail again.
+- Viewer-count-only edits on live stream alerts are now throttled to every 5 minutes while title, category, button, and stream-ended updates remain immediate.
+
+### Modmail & Setup
+
+- Added **Modmail** to the `/setup` hub so server managers can configure Modmail alongside the other setup panels.
+- `/modmail stored` now lets server managers look up and privately download stored ticket transcripts directly by ticket number (with autocomplete for up to 250 stored tickets on `/modmail stored` and `/modmail delete-stored`) or by selecting a ticket from the dropdown menu.
+
+### Commands & Quality of Life
+
+- Added the right-click **Edit Rules** message context menu (Manage Server) to edit existing Hachi rules embeds in place (title, body, and color) without reposting or disturbing verification reactions.
+- Added autocomplete to `/raid incident`, `/raid report`, and `/raid evidence` (recent incident IDs), `/links fix remove`, `/links block remove`, and `/links whitelist url`, and `/security whitelist app` (saved application labels and IDs).
+- `/birthday view` now defaults to your own birthday when no user is specified, and `/birthday list` defaults to the current month when no month is specified.
+- Confirming a past-date `/timestamp` for next year now posts the timestamp publicly instead of leaving it inside the private confirmation reply.
+
 # v3.15.2 - 2026-12-26
 
 ### Modmail

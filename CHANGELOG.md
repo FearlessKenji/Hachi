@@ -2,6 +2,29 @@
 
 Notable changes to Hachi are documented here.
 
+## v3.16.0 - 2026-12-27
+
+### Added
+
+- Added the `Edit Rules` message context menu (`commands/globalCommands/context/editRules.js`) and in-place modal editing in `commands/globalCommands/admin/rules.js` so server managers can edit existing rules embeds without reposting or disturbing verification reactions.
+- Wired Modmail (`openSetupPanel`) into the `/setup` hub (`commands/globalCommands/setup/setup.js`), updated `/modmail stored` (`commands/globalCommands/admin/modmail.js`, `utils/modmail.js`) to retrieve stored transcripts by ticket number or interactive select menu, and added autocomplete across `/modmail stored` / `delete-stored` (up to 250 tickets), `/raid incident` / `report` / `evidence`, `/links fix remove` / `block remove` / `whitelist url`, `/security whitelist app`, and `/stream add` / `remove`.
+- Added optional `twitch` and `kick` username options (backed by nullable `twitchUsername` and `kickUsername` columns in `database/models/channels.js` and `database/dbAudit.js`) to `/stream add`, re-binding provider identities cleanly when an edited entry changes platform usernames.
+- Added `ButtonStyle.Link` buttons (`Watch Twitch` / `Watch Kick`, `Watch Twitch VoD` / `Watch Kick VoD`, and conditional `Join Discord`) to stream announcements and moved `Started` / `Ended` times into non-inline embed fields using localized `<t:UNIX:t>` Discord timestamps with a date-only (`M/D/YYYY`) footer.
+- Added a shared 90-second disconnect grace period across Twitch and Kick polling (`modules/streamUtils.js`, `modules/getTwitch.js`, `modules/getKick.js`) so brief drops reconnect onto the existing live alert without double-pinging while preserving the original start time.
+
+### Changed
+
+- Updated the project version to `3.16.0`.
+- Made `/birthday view` (`user`) and `/birthday list` (`month`) options optional in `commands/globalCommands/utility/birthday.js`, defaulting to the calling user and the server's current month respectively.
+- Migrated pending session state in `commands/globalCommands/utility/timestamp.js` and `commands/globalCommands/admin/rules.js` to bounded `createPendingSessionStore()` stores.
+
+### Fixed
+
+- Fixed `/timestamp` future-year confirmation in `commands/globalCommands/utility/timestamp.js` so confirming posts the timestamp publicly via follow-up instead of leaving it inside the private confirmation reply.
+- Switched Kick VoD lookups in `modules/kickVods.js` from `/api/v1/channels/<slug>` (where Kick emptied `previous_livestreams`) to `/api/v2/channels/<slug>/videos`, skipping active live entries on fallback lookups and private/deleted videos.
+- Throttled viewer-count-only live stream embed edits to every 5 minutes (while still applying title, category, thumbnail, button, and offline updates immediately) and excluded departed servers (`leftAt: null`) from `loadState()` in `modules/streamUtils.js`.
+- Delegated autocomplete interactions in `events/eventsInteractionCreate.js` to command-owned `autocomplete(interaction)` handlers before falling back to `utils/autocompletes.js`.
+
 ## v3.15.2 - 2026-12-26
 
 ### Changed

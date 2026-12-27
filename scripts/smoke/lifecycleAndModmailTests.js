@@ -661,6 +661,72 @@ async function validateModmailTranscriptDelivery() {
 		await handleTicketComponent(storedInteraction, ticket.id, `transcript`);
 		assert(attachmentBytes(storedInteraction).toString(`utf8`).includes(messageRows[0].content),
 			`A compressed Modmail transcript did not round-trip through download.`);
+
+		// Verify /modmail stored retrieves a compressed transcript even after its Discord channel is deleted.
+		const modmailCommand = requireFresh(`commands`, `globalCommands`, `admin`, `modmail.js`);
+		const originalFindOne = ModmailTickets.findOne;
+		const originalFindAll = ModmailTickets.findAll;
+		const deletedChannelTicket = {
+			...ticket,
+			channelId: null,
+			storedAt: new Date(`2026-01-02T00:00:00.000Z`),
+		};
+		try {
+			ModmailTickets.findOne = async ({ where }) =>
+				where.ticketNumber === deletedChannelTicket.ticketNumber ? deletedChannelTicket : null;
+			ModmailTickets.findAll = async () => [deletedChannelTicket];
+
+			let autocompleteChoices = null;
+			await modmailCommand.autocomplete({
+				guildId: deletedChannelTicket.guildId,
+				memberPermissions: { has: flag => flag === PermissionFlagsBits.ManageGuild },
+				options: { getFocused: () => ({ name: `number`, value: `73` }) },
+				respond: async choices => { autocompleteChoices = choices; },
+			});
+			assert(autocompleteChoices?.length === 1 && autocompleteChoices[0].value === 73 &&
+				autocompleteChoices[0].name.includes(`ticket-0073`),
+			`/modmail stored autocomplete did not return matching stored ticket choices.`);
+
+			const browseReplies = [];
+			await modmailCommand.execute({
+				guild: channel.guild,
+				memberPermissions: { has: flag => flag === PermissionFlagsBits.ManageGuild },
+				options: {
+					getSubcommand: () => `stored`,
+					getInteger: () => null,
+				},
+				reply: async payload => { browseReplies.push(payload); },
+			});
+			assert(browseReplies.length === 1 &&
+				browseReplies[0].components?.[0]?.toJSON?.()?.components?.[0]?.custom_id === `modmail:stored:view`,
+			`/modmail stored without a number did not include a select menu to download stored transcripts.`);
+
+			const directLookupInteraction = {
+				...createInteraction(16 * 1024 * 1024),
+				memberPermissions: { has: flag => flag === PermissionFlagsBits.ManageGuild },
+				options: {
+					getSubcommand: () => `stored`,
+					getInteger: () => 73,
+				},
+			};
+			await modmailCommand.execute(directLookupInteraction);
+			assert(attachmentBytes(directLookupInteraction).toString(`utf8`).includes(messageRows[0].content) &&
+				directLookupInteraction.replies[0]?.content?.includes(`ticket-0073`),
+			`/modmail stored <number> did not decode and deliver the stored transcript attachment.`);
+
+			const selectLookupInteraction = {
+				...createInteraction(16 * 1024 * 1024),
+				customId: `modmail:stored:view`,
+				memberPermissions: { has: flag => flag === PermissionFlagsBits.ManageGuild },
+				values: [`73`],
+			};
+			await modmailCommand.handleComponent(selectLookupInteraction);
+			assert(attachmentBytes(selectLookupInteraction).toString(`utf8`).includes(messageRows[0].content),
+				`Selecting a ticket from /modmail stored did not deliver its stored transcript attachment.`);
+		} finally {
+			ModmailTickets.findOne = originalFindOne;
+			ModmailTickets.findAll = originalFindAll;
+		}
 	} finally {
 		ModmailTickets.findByPk = originalFindTicket;
 		ModmailTickets.count = originalCount;

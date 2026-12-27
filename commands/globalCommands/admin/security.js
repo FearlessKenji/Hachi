@@ -435,6 +435,7 @@ module.exports = {
 							option
 								.setName(`application_id`)
 								.setDescription(`Discord application ID.`)
+								.setAutocomplete(true)
 								.setRequired(true),
 						)
 						.addStringOption(option =>
@@ -523,6 +524,35 @@ module.exports = {
 			logError(`Failed to execute security command:`, err);
 			await sendEphemeralNotice(interaction, `Failed to execute security command.`);
 		}
+	},
+
+	async autocomplete(interaction) {
+		const focusedOption = interaction.options.getFocused(true);
+		if (focusedOption.name !== `application_id` || !interaction.guildId ||
+			!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+			await interaction.respond([]);
+			return;
+		}
+		const query = String(focusedOption.value || ``).toLowerCase().trim();
+		const entries = await CommandMonitorWhitelists.findAll({
+			order: [[`label`, `ASC`], [`targetId`, `ASC`]],
+			raw: true,
+			where: { guildId: interaction.guildId, type: WHITELIST_TYPES.APPLICATION },
+		});
+		const choices = entries
+			.filter(entry => {
+				if (!query) {
+					return true;
+				}
+				return entry.targetId.includes(query) ||
+					(entry.label && entry.label.toLowerCase().includes(query));
+			})
+			.slice(0, 25)
+			.map(entry => ({
+				name: formatWhitelistTarget(entry).slice(0, 100),
+				value: entry.targetId,
+			}));
+		await interaction.respond(choices);
 	},
 
 	async handleComponent(interaction) {

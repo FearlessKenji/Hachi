@@ -1,8 +1,9 @@
 // High-level Kick notification loop.
 //
 // A channel row tracks its current live announcement. An ended announcement
-// moves to PendingStreamVods after its Discord edit, letting later streams use
-// new messages while older replays keep retrying until found or timed out.
+// (after a 90-second disconnect grace window) moves to PendingStreamVods after
+// its Discord edit, letting later streams use new messages while older replays
+// keep retrying until found or timed out.
 const { Channels, KickLiveSessions, PendingStreamVods } = require(`../database/dbObjects.js`);
 const { URL } = require(`node:url`);
 const kickUser = require(`./kickUser.js`);
@@ -15,13 +16,26 @@ const { noopProviderPollContext } = require(`./streamPollSupervisor.js`);
 const authTokens = require(`../auth/authTokens.js`);
 const { warn, error } = require(`../utils/writeLog.js`);
 const {
+	OFFLINE_GRACE_MS,
+	clearOfflineGrace,
+	configuredProviderUsername,
+	consumeOfflineGrace,
+	extractDiscordUrl,
+	extractStartLabel,
+	extractStartUnix,
 	fetchMessage,
+	findMessageVodUrl,
 	formatStreamTime,
+	isAwaitingVod,
+	isVodUnavailable,
+	liveComponents,
 	liveEmbed,
 	loadState,
 	notificationRoleId,
+	offlineComponents,
 	offlineEmbed,
 	roleMention,
+	shouldDelayOfflineEnd,
 	streamCategory,
 	streamViewerCount,
 	syncMessage,
@@ -30,6 +44,7 @@ const {
 } = require(`./streamUtils.js`);
 const kickClientId = process.env.kickClientId;
 const provider = `Kick`;
+const endedContent = `The Kick stream has ended.`;
 const MAX_WARNING_ENTRIES = 200;
 const HARD_VOD_RETRY_CUTOFF_MS = 24 * 60 * 60 * 1000;
 const unavailableChannelWarnings = new Set();
@@ -58,16 +73,11 @@ async function observeKickName(chan, streamInfo, savedIdentity) {
 	await recordStreamName(chan, `kick`, observedUserId, observedName);
 }
 
-function findKickVodUrl(embed) {
-	const candidates = [
-		embed?.url,
-		...(embed?.fields || []).map(field => field.value),
-	].filter(Boolean);
-	const match = candidates
-		.map(value => String(value).match(/https?:\/\/(?:www\.)?kick\.com\/[^\s)\]]+\/videos\/[A-Za-z0-9_-]+/iu)?.[0])
-		.find(Boolean);
-
-	return match || null;
+function findKickVodUrl(target) {
+	if (target?.embeds || target?.components) {
+		return findMessageVodUrl(target, provider);
+	}
+	return findMessageVodUrl({ embeds: target ? [target] : [] }, provider);
 }
 
 function cacheBustedThumbnail(thumbnail) {
@@ -84,15 +94,8 @@ function cacheBustedThumbnail(thumbnail) {
 }
 
 function isEndedKickMessage(message) {
-	return message?.content === `The Kick stream has ended.` ||
+	return message?.content === endedContent ||
 		message?.embeds?.[0]?.title?.endsWith(`was live`);
-}
-
-function getStartLabel(embed) {
-	// Pre-upgrade messages retain only the displayed start minute. New messages
-	// also keep their exact start in KickLiveSessions for rapid restarts.
-	const label = embed?.footer?.text?.match(/^Started (.+?)\. (?:Last edited|Stream ended(?: at)?) /u)?.[1];
-	return label && label !== `unknown time` ? label : null;
 }
 
 function liveSessionFor(chan, sessionsByChannel) {
@@ -108,23 +111,23 @@ async function retireKickLiveSession(chan, liveSession) {
 
 async function queueEndedKickMessage(chan, discordChannelId, existingMessage, kickSlug, providerUserId, liveSession) {
 	const existingEmbed = existingMessage.embeds[0];
-	const unavailableVod = existingEmbed?.fields?.some(field =>
-		field.name === provider && field.value === `No VoD available`);
-	if (findKickVodUrl(existingEmbed) || unavailableVod) {
+	if (findKickVodUrl(existingMessage) || isVodUnavailable(existingEmbed, provider)) {
 		await Channels.update({ kickIsLive: false }, { where: { id: chan.id } });
 		await retireKickLiveSession(chan, liveSession);
+		clearOfflineGrace(provider, chan.id);
 		return;
 	}
-	const startLabel = getStartLabel(existingEmbed);
-	const isAwaitingVod = existingEmbed?.fields?.some(field =>
-		field.name === provider && field.value === `Fetching VoD...`);
-	if (!isAwaitingVod) {
+	const startLabel = extractStartLabel(existingEmbed);
+	if (!isAwaitingVod(existingEmbed, provider)) {
 		// Edit before queueing, so a failed Discord edit cannot be mistaken for
 		// an announcement that was already marked ended.
+		const discordUrl = extractDiscordUrl(existingMessage) || chan.discordUrl;
 		const pendingEmbed = offlineEmbed({ provider, existingEmbed, vodUrl: null });
+		const pendingComponents = offlineComponents({ provider, vodUrl: null, discordUrl });
 		await existingMessage.edit({
-			content: `The Kick stream has ended.`,
+			content: endedContent,
 			embeds: [pendingEmbed],
+			components: pendingComponents,
 		});
 	}
 
@@ -146,12 +149,14 @@ async function queueEndedKickMessage(chan, discordChannelId, existingMessage, ki
 	});
 	await Channels.update({ kickIsLive: false }, { where: { id: chan.id } });
 	await retireKickLiveSession(chan, liveSession);
+	clearOfflineGrace(provider, chan.id);
 }
 
 // An unresolved channel is not enough evidence to end its announcement.
 // Only a resolved offline state can move the message into the replay queue.
 async function checkEndedKickMessage(chan, server, guild, client, kickSlug, providerUserId, liveSession) {
 	if (!chan.kickMessageId || !chan.kickIsLive || !chan.kickNotif) {
+		clearOfflineGrace(provider, chan.id);
 		return;
 	}
 
@@ -167,16 +172,14 @@ async function checkEndedKickMessage(chan, server, guild, client, kickSlug, prov
 	if (!existingMessage) {
 		await Channels.update({ kickIsLive: false }, { where: { id: chan.id } });
 		await retireKickLiveSession(chan, liveSession);
+		clearOfflineGrace(provider, chan.id);
 		return;
 	}
 
-	const existingVodUrl = findKickVodUrl(existingMessage.embeds[0]);
-	const unavailableVod = existingMessage.embeds[0]?.fields?.some(field =>
-		field.name === provider && field.value === `No VoD available`);
-
-	if (existingVodUrl || unavailableVod) {
+	if (findKickVodUrl(existingMessage) || isVodUnavailable(existingMessage.embeds[0], provider)) {
 		await Channels.update({ kickIsLive: false }, { where: { id: chan.id } });
 		await retireKickLiveSession(chan, liveSession);
+		clearOfflineGrace(provider, chan.id);
 		return;
 	}
 	if (!kickSlug) {
@@ -185,6 +188,14 @@ async function checkEndedKickMessage(chan, server, guild, client, kickSlug, prov
 	}
 
 	await queueEndedKickMessage(chan, discordChannelId, existingMessage, kickSlug, providerUserId, liveSession);
+}
+
+async function finishUnavailableKickVod(pending, message) {
+	const discordUrl = extractDiscordUrl(message);
+	const embed = offlineEmbed({ provider, existingEmbed: message.embeds[0], vodUnavailable: true });
+	const components = offlineComponents({ provider, vodUrl: null, discordUrl });
+	await message.edit({ content: endedContent, embeds: [embed], components });
+	await pending.destroy();
 }
 
 async function processPendingKickVods(client, channelsById) {
@@ -235,8 +246,7 @@ async function processPendingKickVods(client, channelsById) {
 			unavailableReplayChannels.delete(pending.discordChannelId);
 
 			const message = await fetchMessage(discordChannel, pending.messageId);
-			const replayField = message?.embeds[0]?.fields?.find(field => field.name === provider)?.value;
-			if (!message || findKickVodUrl(message.embeds[0]) || replayField === `No VoD available`) {
+			if (!message || findKickVodUrl(message) || isVodUnavailable(message.embeds[0], provider)) {
 				await pending.destroy();
 				return;
 			}
@@ -245,9 +255,7 @@ async function processPendingKickVods(client, channelsById) {
 			const slug = currentName || pending.providerName;
 			if (!slug) {
 				if (hardExpired) {
-					const embed = offlineEmbed({ provider, existingEmbed: message.embeds[0], vodUnavailable: true });
-					await message.edit({ content: `The Kick stream has ended.`, embeds: [embed] });
-					await pending.destroy();
+					await finishUnavailableKickVod(pending, message);
 				}
 				return;
 			}
@@ -263,31 +271,30 @@ async function processPendingKickVods(client, channelsById) {
 			if (vod?.retryable) {
 				// Bound permanent WAF/404 blocks so stalled rows cannot starve newer replays forever.
 				if (hardExpired) {
-					const embed = offlineEmbed({ provider, existingEmbed: message.embeds[0], vodUnavailable: true });
-					await message.edit({ content: `The Kick stream has ended.`, embeds: [embed] });
-					await pending.destroy();
+					await finishUnavailableKickVod(pending, message);
 				}
 				return;
 			}
 			if (!vod?.url) {
 				if (vodWaitExpired(pending.endedAt)) {
 					// Give the provider a final chance on the cutoff poll before ending retries.
-					const embed = offlineEmbed({ provider, existingEmbed: message.embeds[0], vodUnavailable: true });
-					await message.edit({ content: `The Kick stream has ended.`, embeds: [embed] });
-					await pending.destroy();
+					await finishUnavailableKickVod(pending, message);
 				}
 				return;
 			}
 
+			const discordUrl = extractDiscordUrl(message);
 			const embed = offlineEmbed({
 				provider,
 				existingEmbed: message.embeds[0],
 				vodUrl: vod.url,
 				imageUrl: vod.thumbnail,
 			});
+			const components = offlineComponents({ provider, vodUrl: vod.url, discordUrl });
 			await message.edit({
-				content: `The Kick stream has ended.`,
+				content: endedContent,
 				embeds: [embed],
+				components,
 			});
 			await pending.destroy();
 		} catch (err) {
@@ -299,12 +306,16 @@ async function processPendingKickVods(client, channelsById) {
 /**
  * Main Kick monitoring loop
  * - Loads servers + channels
- * - Normalizes channel names once
+ * - Resolves per-platform usernames and stable broadcaster IDs
  * - Groups channels by guild for fast lookup
  * - Fetches Kick data once globally
- * - Processes Discord updates per server
+ * - Processes Discord updates per server with a 90-second disconnect grace window
  */
-async function getKick(client, pollContext = noopProviderPollContext) {
+async function getKick(
+	client,
+	pollContext = noopProviderPollContext,
+	{ now = Date.now(), offlineGraceMs = OFFLINE_GRACE_MS } = {},
+) {
 	const { kickAuthToken } = authTokens.getAuthTokens();
 	await pollContext.stage(`database-state`);
 	const [streamState, liveSessions] = await Promise.all([
@@ -319,7 +330,8 @@ async function getKick(client, pollContext = noopProviderPollContext) {
 	const identityMap = await getIdentityMap(channels, `kick`);
 	const channelNames = channels
 		.filter(c => c.kickNotif && !identityMap.get(c.id)?.providerUserId)
-		.map(c => c.channelName);
+		.map(c => configuredProviderUsername(c, `kick`))
+		.filter(Boolean);
 	await pollContext.stage(`provider-lookup`, { channelCount: channelNames.length });
 	const [streamsData, channelsById] = await Promise.all([
 		kickStreams.getStreams(channelNames, kickClientId, kickAuthToken),
@@ -339,7 +351,8 @@ async function getKick(client, pollContext = noopProviderPollContext) {
 			continue;
 		}
 		const savedUserId = normalizeBroadcasterId(identityMap.get(chan.id)?.providerUserId);
-		const streamRecord = streamsData[chan.channelName];
+		const configuredSlug = configuredProviderUsername(chan, `kick`);
+		const streamRecord = configuredSlug ? streamsData[configuredSlug] : null;
 		const slugInfo = streamRecord?.data;
 		// A bound row may use its old slug only when that response has the
 		// same broadcaster ID; a recycled slug must not change its identity.
@@ -347,7 +360,7 @@ async function getKick(client, pollContext = noopProviderPollContext) {
 			(channelsById.get(savedUserId) ||
 				(normalizeBroadcasterId(slugInfo?.broadcaster_user_id) === savedUserId ? slugInfo : null)) :
 			slugInfo;
-		resolvedChannels.set(chan.id, { savedUserId, streamRecord, streamInfo });
+		resolvedChannels.set(chan.id, { configuredSlug, savedUserId, streamRecord, streamInfo });
 		const server = serversByGuildId.get(chan.guildId);
 		if (streamInfo?.stream?.is_live && server &&
 			targetChannel(client, chan, server, `selfKickChannelId`).discordChannel) {
@@ -401,7 +414,7 @@ async function getKick(client, pollContext = noopProviderPollContext) {
 				return;
 			}
 
-			const { savedUserId, streamRecord, streamInfo } = resolvedChannels.get(chan.id);
+			const { configuredSlug, savedUserId, streamRecord, streamInfo } = resolvedChannels.get(chan.id);
 
 			if (!savedUserId && (!streamRecord || streamRecord.error)) {
 				return;
@@ -411,7 +424,13 @@ async function getKick(client, pollContext = noopProviderPollContext) {
 				// An unresolved account is not evidence that a tracked stream ended.
 				// Inspect the existing notification without starting a new VoD lookup.
 				if (!unavailableChannelWarnings.has(chan.id)) {
-					warn(`Kick could not resolve saved entry ${chan.channelName}. If its name changed before Hachi recorded its ID, remove the stale entry and add the current name.`);
+					const targetSummary = configuredSlug && configuredSlug !== chan.channelName ?
+						`${chan.channelName} (Kick: ${configuredSlug})` :
+						chan.channelName;
+					warn(
+						`Kick could not resolve saved entry ${targetSummary}. ` +
+						`If its name changed before Hachi recorded its ID, update it with /stream add (kick option) or remove and re-add the entry.`,
+					);
 					unavailableChannelWarnings.add(chan.id);
 				}
 				if (chan.kickIsLive) {
@@ -431,13 +450,17 @@ async function getKick(client, pollContext = noopProviderPollContext) {
 
 			if (!streamInfo.stream?.is_live) {
 				if (chan.kickIsLive) {
+					if (chan.kickMessageId &&
+						shouldDelayOfflineEnd(provider, chan.id, chan.kickMessageId, { now, graceMs: offlineGraceMs })) {
+						return;
+					}
 					try {
 						await checkEndedKickMessage(
 							chan,
 							server,
 							guild,
 							client,
-							streamInfo.slug || (!savedUserId && chan.channelName),
+							streamInfo.slug || (!savedUserId && configuredSlug),
 							savedUserId || normalizeBroadcasterId(streamInfo.broadcaster_user_id),
 							liveSessionFor(chan, sessionsByChannel),
 						);
@@ -474,55 +497,77 @@ async function getKick(client, pollContext = noopProviderPollContext) {
 				`Live now`;
 			const streamThumbnail = streamInfo.stream?.thumbnail;
 			const imageUrl = cacheBustedThumbnail(streamThumbnail);
-			const sendEmbed = liveEmbed({
-				provider,
-				color: 0x00E701,
-				name: displayName,
-				title: streamTitle,
-				url: streamUrl,
-				category: categoryName,
-				viewers: viewerCount,
-				thumbnail: user?.profile_picture,
-				image: imageUrl,
-				discordUrl: chan.discordUrl,
-				startedAt: streamInfo.stream?.start_time,
-				discordInline: true,
-			});
 			const allowedRoleId = notificationRoleId(chan, server, `selfKickRoleId`);
 			const roleText = roleMention(chan, server, `selfKickRoleId`);
 			const content = `${roleText}${displayName} just went live on Kick streaming ${categoryName}!`;
 
 			try {
+				const reconnectedWithinGrace = Boolean(
+					chan.kickIsLive &&
+					chan.kickMessageId &&
+					consumeOfflineGrace(provider, chan.id, chan.kickMessageId, { now, graceMs: offlineGraceMs }),
+				);
 				const previousMessage = chan.kickIsLive ?
 					await fetchMessage(discordChannel, chan.kickMessageId) :
 					null;
 				const liveSession = liveSessionFor(chan, sessionsByChannel);
 				const currentExactStart = kickVods.parseKickStartTime(streamInfo.stream?.start_time);
-				const previousStart = getStartLabel(previousMessage?.embeds[0]);
+				const previousStart = extractStartLabel(previousMessage?.embeds[0]);
 				const currentStart = formatStreamTime(streamInfo.stream?.start_time);
 				const isNewStream = liveSession && currentExactStart ?
 					new Date(liveSession.startTime).getTime() !== currentExactStart.getTime() :
 					Boolean(previousStart && currentStart !== `unknown time` && previousStart !== currentStart);
 				const previousEnded = isEndedKickMessage(previousMessage);
-				if (previousMessage && (isNewStream || previousEnded)) {
+				const shouldReuseAfterGrace = reconnectedWithinGrace && Boolean(previousMessage) && !previousEnded;
+
+				if (previousMessage && ((isNewStream && !shouldReuseAfterGrace) || previousEnded)) {
 					// A new stream can begin between polls. Queue the old replay before
 					// replacing the tracked live message ID with the new announcement.
 					await queueEndedKickMessage(
 						chan,
 						discordChannelId,
 						previousMessage,
-						streamInfo.slug || chan.channelName,
+						streamInfo.slug || configuredSlug || chan.channelName,
 						savedUserId || normalizeBroadcasterId(streamInfo.broadcaster_user_id),
 						liveSession,
 					);
 				}
+
+				let startedAt = streamInfo.stream?.start_time;
+				if (shouldReuseAfterGrace) {
+					// Keep the original Started time when reusing an alert after a brief drop.
+					const priorStartUnix = extractStartUnix(previousMessage?.embeds?.[0]);
+					if (priorStartUnix !== null) {
+						startedAt = new Date(priorStartUnix * 1000);
+					}
+				}
+
+				const sendEmbed = liveEmbed({
+					color: 0x00E701,
+					name: displayName,
+					title: streamTitle,
+					url: streamUrl,
+					category: categoryName,
+					viewers: viewerCount,
+					thumbnail: user?.profile_picture,
+					image: imageUrl,
+					startedAt,
+				});
+				const sendComponents = liveComponents({
+					provider,
+					url: streamUrl,
+					discordUrl: chan.discordUrl,
+				});
+
 				const syncedMessage = await syncMessage({
 					discordChannel,
 					messageId: chan.kickMessageId,
-					shouldEdit: chan.kickIsLive && !isNewStream && !previousEnded,
+					shouldEdit: chan.kickIsLive && (!isNewStream || shouldReuseAfterGrace) && !previousEnded,
 					content,
 					embed: sendEmbed,
+					components: sendComponents,
 					allowedRoleId,
+					now,
 					onSend: message => Channels.update(
 						{ kickMessageId: message.id, kickIsLive: true },
 						{ where: { id: chan.id } },
@@ -532,8 +577,8 @@ async function getKick(client, pollContext = noopProviderPollContext) {
 					liveSession.messageId === syncedMessage.id &&
 					new Date(liveSession.startTime).getTime() === currentExactStart?.getTime();
 				if (currentExactStart && syncedMessage?.id && !sessionMatchesMessage) {
-					// The exact start survives bot restarts; the embed footer alone cannot
-					// distinguish two sessions that began in the same minute. Write only
+					// The exact start survives bot restarts; the embed alone cannot
+					// distinguish two sessions that began in the same second. Write only
 					// when the announcement changes to avoid SQLite churn each poll.
 					await KickLiveSessions.upsert({
 						channelId: chan.id,

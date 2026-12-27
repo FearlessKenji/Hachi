@@ -68,6 +68,11 @@ function buildSetupEmbed() {
 				inline: false,
 			},
 			{
+				name: `Modmail`,
+				value: `Configure the managed #modmail channel, staff roles, and stored ticket limit.`,
+				inline: false,
+			},
+			{
 				name: `Other Setup Commands`,
 				value: `Use \`/links\` for link handling, \`/rules\` for verification, and \`/reaction roles add\` for role panels.`,
 				inline: false,
@@ -97,6 +102,12 @@ function buildSetupComponents(setupId) {
 			new ButtonBuilder()
 				.setCustomId(`setup:${setupId}:raid`)
 				.setLabel(`Raid Protection`)
+				.setStyle(ButtonStyle.Secondary),
+		),
+		new ActionRowBuilder().addComponents(
+			new ButtonBuilder()
+				.setCustomId(`setup:${setupId}:modmail`)
+				.setLabel(`Modmail`)
 				.setStyle(ButtonStyle.Secondary),
 		),
 	];
@@ -290,6 +301,8 @@ module.exports = {
 				await routeToCommandPanel(interaction, setupId, `security`);
 			} else if (action === `raid`) {
 				await routeToCommandPanel(interaction, setupId, `raid`);
+			} else if (action === `modmail`) {
+				await routeToCommandPanel(interaction, setupId, `modmail`);
 			} else if (action === `announcements`) {
 				await showAnnouncementsPanel(interaction, setupId);
 			} else if (action === `announcementChannel`) {

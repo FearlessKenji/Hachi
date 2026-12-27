@@ -1,7 +1,8 @@
 // /timestamp command.
 //
 // Converts date/time input and timezones into Discord timestamp markup. When
-// Hachi infers a future year, the confirmation and its result stay private.
+// Hachi infers a future year, the confirmation stays private and posts publicly
+// once confirmed.
 const {
 	ActionRowBuilder,
 	ApplicationIntegrationType,
@@ -12,11 +13,12 @@ const {
 	SlashCommandBuilder,
 } = require(`discord.js`);
 const { DateTime } = require(`luxon`);
+const { createPendingSessionStore } = require(`../../../utils/pendingSessions.js`);
 
 const CONFIRM_TIMEOUT_MS = 10 * 60 * 1000;
 // Confirmations are process-local because they only exist between one slash
 // command response and a nearby button click.
-const pendingConfirmations = new Map();
+const pendingConfirmations = createPendingSessionStore({ ttlMs: CONFIRM_TIMEOUT_MS });
 
 // Formats with explicit years. Keep this list broad so users can type natural
 // American dates, ISO-ish dates, short years, month names, and 12/24-hour times.
@@ -172,25 +174,12 @@ function buildConfirmComponents(timestampId) {
 }
 
 function setPendingConfirmation(timestampId, pendingConfirmation) {
-	const timeout = setTimeout(() => {
-		pendingConfirmations.delete(timestampId);
-	}, CONFIRM_TIMEOUT_MS);
-
-	pendingConfirmations.set(timestampId, {
-		...pendingConfirmation,
-		timeout,
-	});
+	pendingConfirmations.set(timestampId, pendingConfirmation);
 }
 
 function clearPendingConfirmation(timestampId) {
 	const pendingConfirmation = pendingConfirmations.get(timestampId);
-
-	if (pendingConfirmation?.timeout) {
-		clearTimeout(pendingConfirmation.timeout);
-	}
-
 	pendingConfirmations.delete(timestampId);
-
 	return pendingConfirmation;
 }
 
@@ -316,9 +305,12 @@ module.exports = {
 		}
 
 		await interaction.update({
+			content: `Timestamp posted.`,
+			components: [],
+		});
+		await interaction.followUp({
 			allowedMentions: { parse: [] },
 			content: buildTimestampResponse(pendingConfirmation.title, pendingConfirmation.dateTime),
-			components: [],
 		});
 	},
 };

@@ -86,6 +86,8 @@ const EXPECTED_SCHEMA = [
 		columns: [
 			column(`id`, `INTEGER`, { autoIncrement: true, primaryKey: true }),
 			column(`channelName`, `VARCHAR(255)`),
+			column(`twitchUsername`, `VARCHAR(255)`, { nullable: true }),
+			column(`kickUsername`, `VARCHAR(255)`, { nullable: true }),
 			column(`discordUrl`, `VARCHAR(255)`, { nullable: true }),
 			column(`isSelf`, `TINYINT(1)`, { defaultValue: `0` }),
 			column(`twitchStreamId`, `VARCHAR(255)`, { nullable: true }),

@@ -29,6 +29,7 @@ const {
 	formatChannel,
 	formatRole,
 	formatStaffSpamAction,
+	formatTriggerType,
 	formatYesNo,
 	getIncidentDetails,
 	getRaidConfig,
@@ -882,6 +883,7 @@ module.exports = {
 					option
 						.setName(`id`)
 						.setDescription(`Incident ID.`)
+						.setAutocomplete(true)
 						.setRequired(true),
 				),
 		)
@@ -893,6 +895,7 @@ module.exports = {
 					option
 						.setName(`id`)
 						.setDescription(`Incident ID.`)
+						.setAutocomplete(true)
 						.setRequired(true),
 				),
 		)
@@ -904,6 +907,7 @@ module.exports = {
 					option
 						.setName(`id`)
 						.setDescription(`Incident ID.`)
+						.setAutocomplete(true)
 						.setRequired(true),
 				)
 				.addStringOption(option =>
@@ -1080,6 +1084,30 @@ module.exports = {
 			logError(`Failed to execute raid command:`, err);
 			await sendRaidErrorResponse(interaction, `Failed to execute raid command.`);
 		}
+	},
+
+	async autocomplete(interaction) {
+		const focusedOption = interaction.options.getFocused(true);
+		if (focusedOption.name !== `id` || !interaction.guildId ||
+			!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+			await interaction.respond([]);
+			return;
+		}
+		const query = String(focusedOption.value ?? ``).toLowerCase().trim();
+		const incidents = await listRecentIncidents(interaction.guildId, 25);
+		const choices = incidents
+			.map(incident => {
+				const trigger = formatTriggerType(incident.triggerType);
+				const date = incident.startedAt ? new Date(incident.startedAt).toISOString().slice(0, 10) : `unknown date`;
+				return {
+					id: incident.id,
+					label: `#${incident.id} — ${trigger} (${date})`,
+				};
+			})
+			.filter(item => !query || item.label.toLowerCase().includes(query) || String(item.id).includes(query))
+			.slice(0, 25)
+			.map(item => ({ name: item.label.slice(0, 100), value: item.id }));
+		await interaction.respond(choices);
 	},
 
 	async handleComponent(interaction) {
