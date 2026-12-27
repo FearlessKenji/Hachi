@@ -338,31 +338,43 @@ function validatePureHelpers() {
 			},
 			provider,
 			vodUrl: null,
+			endedAt: new Date(`2026-10-23T20:46:00Z`),
 		}).toJSON();
 
 		assert(pendingEmbed.title === `PirateSoftware was live`, `${provider} pending VoD embed still claims the stream is live.`);
-		assert(pendingEmbed.fields.find(field => field.name === provider)?.value === `Fetching VoD...`,
+		assert(pendingEmbed.fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...`,
 			`${provider} pending VoD embed did not show its retry status.`);
-		assert(pendingEmbed.footer.text.startsWith(`Started 10/23/2026, 4:09 AM EDT. Stream ended `) &&
-			!pendingEmbed.footer.text.includes(`Stream ended at `) &&
-			!pendingEmbed.footer.text.includes(`Last edited`), `${provider} offline footer did not record the stream end.`);
+		assert(pendingEmbed.fields.find(field => field.name === `Ended`)?.value?.startsWith(`<t:`) &&
+			pendingEmbed.fields.find(field => field.name === `Ended`)?.inline === false,
+		`${provider} offline embed did not record a non-inline Ended Discord timestamp.`);
+		assert(pendingEmbed.footer.text === `10/23/2026`, `${provider} offline footer did not record the stream date.`);
 		assert(!pendingEmbed.url, `${provider} pending VoD embed linked to an unavailable replay.`);
 		const unavailableEmbed = offlineEmbed({
 			provider,
 			existingEmbed: pendingEmbed,
 			vodUnavailable: true,
+			endedAt: new Date(`2026-10-24T12:00:00Z`),
 		}).toJSON();
-		assert(unavailableEmbed.fields.find(field => field.name === provider)?.value === `No VoD available` &&
+		assert(unavailableEmbed.fields.find(field => field.name === `Replay`)?.value === `No VoD available` &&
+			unavailableEmbed.fields.find(field => field.name === `Ended`)?.value ===
+			pendingEmbed.fields.find(field => field.name === `Ended`)?.value &&
 			unavailableEmbed.footer.text === pendingEmbed.footer.text && !unavailableEmbed.url,
 		`${provider} expired VoD embed did not preserve the end time and remove the pending status.`);
 
-		const completeEmbed = offlineEmbed({ provider, existingEmbed: pendingEmbed, vodUrl }).toJSON();
+		const completeEmbed = offlineEmbed({
+			provider,
+			existingEmbed: pendingEmbed,
+			vodUrl,
+			endedAt: new Date(`2026-10-24T12:00:00Z`),
+		}).toJSON();
 
-		assert(completeEmbed.fields.find(field => field.name === provider)?.value === `[Watch VoD](${vodUrl})`,
-			`${provider} replay embed did not replace its pending status with the VoD link.`);
+		assert(!completeEmbed.fields.some(field => field.name === `Replay`),
+			`${provider} replay embed did not remove its temporary Replay status field once the VoD arrived.`);
 		assert(completeEmbed.url === vodUrl, `${provider} replay embed did not link its title to the VoD.`);
-		assert(completeEmbed.footer.text === pendingEmbed.footer.text,
-			`${provider} replay update changed the previously recorded end time.`);
+		assert(completeEmbed.footer.text === pendingEmbed.footer.text &&
+			completeEmbed.fields.find(field => field.name === `Ended`)?.value ===
+			pendingEmbed.fields.find(field => field.name === `Ended`)?.value,
+		`${provider} replay update changed the previously recorded end time.`);
 	}
 	const endedAt = new Date(`2026-10-23T12:00:00Z`);
 	assert(!vodWaitExpired(endedAt, new Date(`2026-10-23T17:59:59Z`)) &&

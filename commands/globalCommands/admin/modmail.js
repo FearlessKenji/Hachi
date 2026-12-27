@@ -22,6 +22,7 @@ const {
 	getConfig,
 	getRoleIds,
 	handleTicketComponent,
+	sendStoredTranscript,
 	ticketName,
 } = require(`../../../utils/modmail.js`);
 
@@ -48,7 +49,15 @@ function setupEmbed(settings) {
 		.setFooter({ text: `Ping roles automatically receive ticket access. @everyone cannot be added.` });
 }
 
-function setupComponents(setupId) {
+function setupComponents(setupId, parentSetupId = null) {
+	const actionButtons = [
+		new ButtonBuilder().setCustomId(`modmail:setup:${setupId}:submit`).setLabel(`Create or Update Modmail`).setStyle(ButtonStyle.Success),
+	];
+	if (parentSetupId) {
+		actionButtons.push(
+			new ButtonBuilder().setCustomId(`setup:${parentSetupId}:home`).setLabel(`Back to Setup`).setStyle(ButtonStyle.Secondary),
+		);
+	}
 	return [
 		new ActionRowBuilder().addComponents(
 			new RoleSelectMenuBuilder().setCustomId(`modmail:setup:${setupId}:ping`).setPlaceholder(`Select roles to ping`).setMinValues(0).setMaxValues(25),
@@ -61,26 +70,38 @@ function setupComponents(setupId) {
 				[25, 50, 100, 250].map(value => new StringSelectMenuOptionBuilder().setLabel(String(value)).setValue(String(value))),
 			),
 		),
-		new ActionRowBuilder().addComponents(
-			new ButtonBuilder().setCustomId(`modmail:setup:${setupId}:submit`).setLabel(`Create or Update Modmail`).setStyle(ButtonStyle.Success),
-		),
+		new ActionRowBuilder().addComponents(actionButtons),
 	];
 }
 
-async function openSetup(interaction) {
+async function openSetupPanel(interaction, { parentSetupId = null, update = false } = {}) {
 	const existing = await getConfig(interaction.guild.id);
 	const roles = getRoleIds(existing);
 	const settings = {
 		allowedRoleIds: roles.allowedRoleIds,
 		guildId: interaction.guild.id,
 		maxStoredTickets: existing?.maxStoredTickets || 50,
+		parentSetupId,
 		pingRoleIds: roles.pingRoleIds,
 		ticketCategoryId: existing?.ticketCategoryId || null,
 		userId: interaction.user.id,
 	};
 
 	pendingSetups.set(interaction.id, settings);
-	await interaction.reply({ embeds: [setupEmbed(settings)], components: setupComponents(interaction.id), flags: MessageFlags.Ephemeral });
+	const payload = {
+		content: null,
+		embeds: [setupEmbed(settings)],
+		components: setupComponents(interaction.id, parentSetupId),
+	};
+	if (update) {
+		await interaction.update(payload);
+		return;
+	}
+	await interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
+}
+
+async function openSetup(interaction) {
+	return openSetupPanel(interaction);
 }
 
 async function handleSetup(interaction, setupId, action) {
@@ -114,7 +135,7 @@ async function handleSetup(interaction, setupId, action) {
 	}
 
 	if (action !== `submit`) {
-		return interaction.update({ embeds: [setupEmbed(settings)], components: setupComponents(setupId) });
+		return interaction.update({ embeds: [setupEmbed(settings)], components: setupComponents(setupId, settings.parentSetupId) });
 	}
 
 	await interaction.deferUpdate();
@@ -149,19 +170,84 @@ async function showStatus(interaction) {
 	});
 }
 
-async function listStored(interaction) {
+function formatStoredDate(date) {
+	if (!date) {
+		return `unknown date`;
+	}
+	const parsed = new Date(date);
+	return Number.isNaN(parsed.getTime()) ? `unknown date` : parsed.toISOString().slice(0, 10);
+}
+
+async function fetchStoredTicketByNumber(guildId, number) {
+	if (!Number.isSafeInteger(number) || number < 1) {
+		return null;
+	}
+	return ModmailTickets.findOne({
+		where: { guildId, storedAt: { [Op.ne]: null }, ticketNumber: number },
+	});
+}
+
+async function viewStored(interaction) {
+	const requestedNumber = interaction.options.getInteger(`number`);
+	if (requestedNumber !== null) {
+		const ticket = await fetchStoredTicketByNumber(interaction.guild.id, requestedNumber);
+		if (!ticket) {
+			return interaction.reply({ content: `Stored ticket ${ticketName(requestedNumber)} was not found.`, flags: MessageFlags.Ephemeral });
+		}
+		return sendStoredTranscript(interaction, ticket);
+	}
+
 	const tickets = await ModmailTickets.findAll({
 		limit: 25,
 		order: [[`storedAt`, `DESC`]],
 		where: { guildId: interaction.guild.id, storedAt: { [Op.ne]: null } },
 	});
-	const content = tickets.length ?
-		tickets.map(ticket =>
-			`• **${ticketName(ticket.ticketNumber)}** — opened by <@${ticket.openerId}>, stored <t:${Math.floor(ticket.storedAt.getTime() / 1000)}:R>`,
-		).join(`\n`) :
-		`No tickets are stored.`;
+	if (!tickets.length) {
+		return interaction.reply({ content: `No tickets are stored.`, flags: MessageFlags.Ephemeral });
+	}
 
-	await interaction.reply({ content, allowedMentions: { parse: [] }, flags: MessageFlags.Ephemeral });
+	const lines = tickets.map(ticket =>
+		`• **${ticketName(ticket.ticketNumber)}** — opened by <@${ticket.openerId}>, stored <t:${Math.floor(new Date(ticket.storedAt).getTime() / 1000)}:R>`,
+	);
+	const output = [];
+	let length = 0;
+	for (const [index, line] of lines.entries()) {
+		const remaining = lines.length - index - 1;
+		const suffix = remaining > 0 ? `\n…and ${remaining} more in the menu below.` : ``;
+		if (length + (output.length ? 1 : 0) + line.length + suffix.length > 2000) {
+			output.push(`…and ${lines.length - index} more in the menu below.`);
+			break;
+		}
+		output.push(line);
+		length += (output.length > 1 ? 1 : 0) + line.length;
+	}
+	const content = output.join(`\n`);
+	const select = new StringSelectMenuBuilder()
+		.setCustomId(`modmail:stored:view`)
+		.setPlaceholder(`Select a stored ticket to download its transcript`)
+		.addOptions(tickets.map(ticket => new StringSelectMenuOptionBuilder()
+			.setLabel(ticketName(ticket.ticketNumber))
+			.setDescription(`Stored ${formatStoredDate(ticket.storedAt)} • Opener ID ${ticket.openerId}`.slice(0, 100))
+			.setValue(String(ticket.ticketNumber))));
+
+	await interaction.reply({
+		content,
+		components: [new ActionRowBuilder().addComponents(select)],
+		allowedMentions: { parse: [] },
+		flags: MessageFlags.Ephemeral,
+	});
+}
+
+async function handleStoredSelect(interaction) {
+	if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+		return interaction.reply({ content: `You need Manage Server to retrieve stored modmail transcripts.`, flags: MessageFlags.Ephemeral });
+	}
+	const number = Number(interaction.values?.[0]);
+	const ticket = await fetchStoredTicketByNumber(interaction.guild.id, number);
+	if (!ticket) {
+		return interaction.reply({ content: `That stored ticket was not found.`, flags: MessageFlags.Ephemeral });
+	}
+	return sendStoredTranscript(interaction, ticket);
 }
 
 async function deleteStored(interaction) {
@@ -192,9 +278,10 @@ module.exports = {
 		.setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
 		.addSubcommand(command => command.setName(`setup`).setDescription(`Create or update the Modmail system.`))
 		.addSubcommand(command => command.setName(`status`).setDescription(`Show the current Modmail configuration.`))
-		.addSubcommand(command => command.setName(`stored`).setDescription(`List recently stored Modmail tickets.`))
+		.addSubcommand(command => command.setName(`stored`).setDescription(`Look up and download stored Modmail ticket transcripts.`)
+			.addIntegerOption(option => option.setName(`number`).setDescription(`Ticket number to download (leave blank to browse stored tickets).`).setMinValue(1).setAutocomplete(true)))
 		.addSubcommand(command => command.setName(`delete-stored`).setDescription(`Remove a stored ticket transcript.`)
-			.addIntegerOption(option => option.setName(`number`).setDescription(`Ticket number, without leading zeroes.`).setRequired(true).setMinValue(1))),
+			.addIntegerOption(option => option.setName(`number`).setDescription(`Ticket number, without leading zeroes.`).setRequired(true).setMinValue(1).setAutocomplete(true))),
 
 	help: {
 		category: `management`,
@@ -202,7 +289,7 @@ module.exports = {
 		entries: [
 			{ command: `/modmail setup`, description: `create the managed Modmail entry channel and configure staff roles.` },
 			{ command: `/modmail status`, description: `show Modmail channels, roles, numbering, and storage usage.` },
-			{ command: `/modmail stored`, description: `list stored ticket transcripts.` },
+			{ command: `/modmail stored`, description: `browse and download stored ticket transcripts.` },
 			{ command: `/modmail delete-stored`, description: `remove a stored ticket transcript.` },
 		],
 	},
@@ -221,11 +308,41 @@ module.exports = {
 			return showStatus(interaction);
 		}
 		if (subcommand === `stored`) {
-			return listStored(interaction);
+			return viewStored(interaction);
 		}
 		if (subcommand === `delete-stored`) {
 			return deleteStored(interaction);
 		}
+	},
+
+	async autocomplete(interaction) {
+		const focusedOption = interaction.options.getFocused(true);
+		if (focusedOption.name !== `number` || !interaction.guildId ||
+			!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+			await interaction.respond([]);
+			return;
+		}
+		const query = String(focusedOption.value ?? ``).toLowerCase().trim();
+		const tickets = await ModmailTickets.findAll({
+			limit: 250,
+			order: [[`storedAt`, `DESC`]],
+			where: { guildId: interaction.guildId, storedAt: { [Op.ne]: null } },
+		});
+		const choices = tickets
+			.filter(ticket => {
+				if (!query) {
+					return true;
+				}
+				return String(ticket.ticketNumber).includes(query) ||
+					ticketName(ticket.ticketNumber).includes(query) ||
+					String(ticket.openerId || ``).includes(query);
+			})
+			.slice(0, 25)
+			.map(ticket => ({
+				name: `${ticketName(ticket.ticketNumber)} — stored ${formatStoredDate(ticket.storedAt)} (opener ${ticket.openerId})`.slice(0, 100),
+				value: ticket.ticketNumber,
+			}));
+		await interaction.respond(choices);
 	},
 
 	async handleComponent(interaction) {
@@ -237,8 +354,13 @@ module.exports = {
 		if (parts[1] === `setup`) {
 			return handleSetup(interaction, parts[2], parts[3]);
 		}
+		if (parts[1] === `stored` && parts[2] === `view`) {
+			return handleStoredSelect(interaction);
+		}
 		if (parts[1] === `ticket`) {
 			return handleTicketComponent(interaction, parts[2], parts[3], parts[4]);
 		}
 	},
+
+	openSetupPanel,
 };

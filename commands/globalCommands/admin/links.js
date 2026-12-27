@@ -382,12 +382,12 @@ module.exports = {
 					domainOption(option, `replacement`, `Replacement domain, such as www.kkinstagram.com.`).setAutocomplete(true),
 				))
 			.addSubcommand(command => command.setName(`remove`).setDescription(`Remove a domain mapping.`)
-				.addStringOption(option => domainOption(option, `source`, `Original domain to remove.`))))
+				.addStringOption(option => domainOption(option, `source`, `Original domain to remove.`).setAutocomplete(true))))
 		.addSubcommandGroup(group => group.setName(`whitelist`).setDescription(`Manage link-fixing whitelist exemptions.`)
 			.addSubcommand(command => command.setName(`url`).setDescription(`Whitelist a URL or profile/path prefix from link fixing.`)
 				.addStringOption(addActionOption)
 				.addStringOption(option =>
-					option.setName(`url`).setDescription(`URL or domain/path, such as https://instagram.com/username.`).setRequired(true).setMaxLength(200),
+					option.setName(`url`).setDescription(`URL or domain/path, such as https://instagram.com/username.`).setRequired(true).setMaxLength(200).setAutocomplete(true),
 				))
 			.addSubcommand(command => command.setName(`channel`).setDescription(`Whitelist a channel from link fixing.`)
 				.addStringOption(addActionOption)
@@ -403,7 +403,7 @@ module.exports = {
 			.addSubcommand(command => command.setName(`add`).setDescription(`Add a blocked domain and its subdomains.`)
 				.addStringOption(option => domainOption(option, `domain`, `Domain to block.`, MAX_BLOCKED_DOMAIN_LENGTH)))
 			.addSubcommand(command => command.setName(`remove`).setDescription(`Remove a blocked domain.`)
-				.addStringOption(option => domainOption(option, `domain`, `Domain to remove.`, MAX_BLOCKED_DOMAIN_LENGTH))))
+				.addStringOption(option => domainOption(option, `domain`, `Domain to remove.`, MAX_BLOCKED_DOMAIN_LENGTH).setAutocomplete(true))))
 		.setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
 		.setContexts(InteractionContextType.Guild),
 	help: { category: `management`, permissions: [PermissionFlagsBits.ManageGuild], entries: [
@@ -411,6 +411,91 @@ module.exports = {
 		{ command: `/links whitelist`, description: `exempt URLs, channels, users, or roles from link fixing.` },
 		{ command: `/links block`, description: `manage AutoMod-backed blocked link sources.` },
 	] },
+	async autocomplete(interaction) {
+		if (!interaction.guildId || !interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+			await interaction.respond([]);
+			return;
+		}
+		const group = interaction.options.getSubcommandGroup(false);
+		const subcommand = interaction.options.getSubcommand(false);
+		const focusedOption = interaction.options.getFocused(true);
+		const query = String(focusedOption.value || ``).toLowerCase().trim();
+
+		if (group === `fix` && subcommand === `add` && [`source`, `replacement`].includes(focusedOption.name)) {
+			const source = interaction.options.getString(`source`)?.toLowerCase();
+			const seen = new Set();
+			const choices = RECOMMENDED_FIX_RULES
+				.filter(rule => !source || focusedOption.name === `source` || rule.sourceDomain === source)
+				.map(rule => ({
+					name: `${rule.sourceDomain} → ${rule.targetDomain}`,
+					value: focusedOption.name === `source` ? rule.sourceDomain : rule.targetDomain,
+				}))
+				.filter(choice => {
+					if (!choice.value.includes(query) || seen.has(choice.value)) {
+						return false;
+					}
+					seen.add(choice.value);
+					return true;
+				})
+				.slice(0, 25);
+			await interaction.respond(choices);
+			return;
+		}
+
+		if (group === `fix` && subcommand === `remove` && focusedOption.name === `source`) {
+			const rules = await LinkFixRules.findAll({
+				order: [[`sourceDomain`, `ASC`]],
+				raw: true,
+				where: { guildId: interaction.guildId },
+			});
+			const choices = rules
+				.filter(rule => !query || rule.sourceDomain.includes(query) || rule.targetDomain.includes(query))
+				.slice(0, 25)
+				.map(rule => ({
+					name: `${rule.sourceDomain} → ${rule.targetDomain}`.slice(0, 100),
+					value: rule.sourceDomain,
+				}));
+			await interaction.respond(choices);
+			return;
+		}
+
+		if (group === `block` && subcommand === `remove` && focusedOption.name === `domain`) {
+			const rules = await LinkBlockRules.findAll({
+				order: [[`isGenerated`, `ASC`], [`domain`, `ASC`]],
+				raw: true,
+				where: { guildId: interaction.guildId },
+			});
+			const choices = rules
+				.filter(rule => !query || rule.domain.includes(query))
+				.slice(0, 25)
+				.map(rule => ({
+					name: `${rule.domain}${rule.isGenerated ? ` (affiliate)` : ``}`.slice(0, 100),
+					value: rule.domain,
+				}));
+			await interaction.respond(choices);
+			return;
+		}
+
+		if (group === `whitelist` && subcommand === `url` && focusedOption.name === `url`) {
+			const entries = await LinkFixWhitelists.findAll({
+				order: [[`target`, `ASC`]],
+				raw: true,
+				where: { guildId: interaction.guildId, type: `url` },
+			});
+			const choices = entries
+				.filter(entry => entry.target.length <= 100 && (!query || entry.target.toLowerCase().includes(query)))
+				.slice(0, 25)
+				.map(entry => ({
+					name: entry.target,
+					value: entry.target,
+				}));
+			await interaction.respond(choices);
+			return;
+		}
+
+		await interaction.respond([]);
+	},
+
 	async execute(interaction) {
 		if (!await requireManageServer(interaction)) {
 			return;

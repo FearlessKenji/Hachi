@@ -13,6 +13,14 @@ module.exports = (sequelize, DataTypes) => {
 			type: DataTypes.STRING,
 			allowNull: false,
 		},
+		twitchUsername: {
+			type: DataTypes.STRING,
+			allowNull: true,
+		},
+		kickUsername: {
+			type: DataTypes.STRING,
+			allowNull: true,
+		},
 		discordUrl: {
 			type: DataTypes.STRING,
 			allowNull: true,

@@ -1050,6 +1050,36 @@ function splitTranscript(transcript, attachmentSizeLimit) {
 	return parts;
 }
 
+async function deliverTranscriptParts(interaction, ticket, parts, { headerText = null } = {}) {
+	const name = ticketName(ticket.ticketNumber);
+	let sentParts = 0;
+	try {
+		for (const [partIndex, part] of parts.entries()) {
+			const filename = parts.length === 1 ? `${name}.txt` : `${name}-part-${String(partIndex + 1).padStart(2, `0`)}.txt`;
+			const defaultLabel = parts.length === 1 ?
+				`Transcript for ${name}.` :
+				`Transcript for ${name}, part ${partIndex + 1} of ${parts.length}.`;
+			const content = headerText && partIndex === 0 ?
+				(parts.length === 1 ? headerText : `${headerText} (part 1 of ${parts.length})`) :
+				defaultLabel;
+			const payload = {
+				allowedMentions: { parse: [] },
+				content,
+				files: [new AttachmentBuilder(part, { name: filename })],
+			};
+			if (partIndex === 0) {
+				await interaction.editReply(payload);
+			} else {
+				await interaction.followUp({ ...payload, ephemeral: true });
+			}
+			sentParts++;
+		}
+	} catch (err) {
+		error(`Could not deliver Modmail transcript ${ticket.id}:`, err);
+		await interaction.editReply({ content: `Could not deliver the complete transcript (${sentParts} of ${parts.length} parts sent). Please retry.` });
+	}
+}
+
 async function sendTranscript(interaction, ticket) {
 	await interaction.deferReply({ ephemeral: true });
 	let parts;
@@ -1076,26 +1106,39 @@ async function sendTranscript(interaction, ticket) {
 		throw new Error(`Could not prepare Modmail transcript for ticket ${ticket.id}.`, { cause: err });
 	}
 
-	const name = ticketName(ticket.ticketNumber);
-	let sentParts = 0;
+	await deliverTranscriptParts(interaction, ticket, parts);
+}
+
+async function sendStoredTranscript(interaction, ticket) {
+	await interaction.deferReply({ ephemeral: true });
+	let parts;
 	try {
-		for (const [partIndex, part] of parts.entries()) {
-			const filename = parts.length === 1 ? `${name}.txt` : `${name}-part-${String(partIndex + 1).padStart(2, `0`)}.txt`;
-			const payload = {
-				content: parts.length === 1 ? `Transcript for ${name}.` : `Transcript for ${name}, part ${partIndex + 1} of ${parts.length}.`,
-				files: [new AttachmentBuilder(part, { name: filename })],
-			};
-			if (partIndex === 0) {
-				await interaction.editReply(payload);
-			} else {
-				await interaction.followUp({ ...payload, ephemeral: true });
+		let transcript = null;
+		if (ticket.transcript) {
+			transcript = await decodeStoredTranscript(ticket.transcript);
+		} else if (ticket.channelId && interaction.guild) {
+			// A reopened stored ticket clears its snapshot until closed again; fall
+			// back to reading its live channel if it still exists.
+			const ticketChannel = await fetchGuildChannelIfPresent(interaction.guild, ticket.channelId);
+			if (ticketChannel) {
+				transcript = await generateTranscript(ticketChannel, ticket);
 			}
-			sentParts++;
 		}
+		if (!transcript) {
+			return interaction.editReply({ content: `Stored transcript for ${ticketName(ticket.ticketNumber)} is unavailable.` });
+		}
+		parts = splitTranscript(transcript, interaction.attachmentSizeLimit);
 	} catch (err) {
-		error(`Could not deliver Modmail transcript ${ticket.id}:`, err);
-		await interaction.editReply({ content: `Could not deliver the complete transcript (${sentParts} of ${parts.length} parts sent). Please retry.` });
+		if (err instanceof TranscriptLimitError) {
+			return interaction.editReply({ content: err.message });
+		}
+		throw new Error(`Could not prepare stored Modmail transcript for ticket ${ticket.id}.`, { cause: err });
 	}
+
+	const storedUnix = ticket.storedAt ? Math.floor(new Date(ticket.storedAt).getTime() / 1000) : null;
+	const storedDetail = storedUnix ? `, stored <t:${storedUnix}:f>` : ``;
+	const headerText = `Stored transcript for **${ticketName(ticket.ticketNumber)}** (opened by <@${ticket.openerId}>${storedDetail}).`;
+	await deliverTranscriptParts(interaction, ticket, parts, { headerText });
 }
 
 async function storeTicket(interaction, ticket, config) {
@@ -1343,5 +1386,6 @@ module.exports = {
 	memberHasConfiguredRole,
 	memberIsStaff,
 	restoreDeletedPanel,
+	sendStoredTranscript,
 	ticketName,
 };

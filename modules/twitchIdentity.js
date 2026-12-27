@@ -3,6 +3,7 @@
 const { error } = require(`../utils/writeLog.js`);
 const { URL } = require(`node:url`);
 const { fetchProviderApi } = require(`./providerFetch.js`);
+const { configuredProviderUsername } = require(`./streamUtils.js`);
 
 const MAX_USERS_PER_REQUEST = 100;
 
@@ -12,7 +13,10 @@ async function getTwitchUsers(channels, identityMap, clientID, authKey) {
 
 	for (const chan of channels) {
 		const userId = identityMap.get(chan.id)?.providerUserId;
-		const login = chan.channelName.toLowerCase();
+		const login = configuredProviderUsername(chan, `twitch`);
+		if (!userId && !login) {
+			continue;
+		}
 		const key = userId ? `id:${userId}` : `login:${login}`;
 
 		if (!requests.has(key)) {

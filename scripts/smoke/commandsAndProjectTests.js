@@ -135,7 +135,7 @@ function collectCommands() {
 	assert(globalData.length === globalCount, `Global command data count does not match loaded global command count.`);
 	assert(guildData.length === guildCount, `Guild command data count does not match loaded guild command count.`);
 	assert(
-		messageContextNames.join(`|`) === `Convert to Reaction Roles|Edit Reaction Roles`,
+		messageContextNames.join(`|`) === `Convert to Reaction Roles|Edit Reaction Roles|Edit Rules`,
 		`Unexpected message context command set: ${messageContextNames.join(`, `) || `none`}.`,
 	);
 
@@ -163,16 +163,17 @@ async function validateSetupHubOrdering() {
 	});
 
 	const fields = replyPayload?.embeds?.[0]?.data?.fields?.map(field => field.name) || [];
-	const buttons = replyPayload?.components?.[0]?.components?.map(button => button.data) || [];
+	const buttons = (replyPayload?.components || []).flatMap(row => row.components.map(button => button.data));
 	const expectedOrder = [
 		`Hachi Updates`,
 		`Stream Notifications`,
 		`Birthday Posts`,
 		`Security Reporting`,
 		`Raid Protection`,
+		`Modmail`,
 	];
 
-	assert(fields.slice(0, 5).join(`|`) === expectedOrder.join(`|`), `/setup embed fields are not in the expected order.`);
+	assert(fields.slice(0, 6).join(`|`) === expectedOrder.join(`|`), `/setup embed fields are not in the expected order.`);
 	assert(buttons.map(button => button.label).join(`|`) === expectedOrder.join(`|`), `/setup buttons are not in the expected order.`);
 	assert(buttons[0]?.style === ButtonStyle.Primary, `Hachi Updates should be the primary setup button.`);
 	assert(buttons.slice(1).every(button => button.style === ButtonStyle.Secondary), `Non-primary setup buttons should use secondary style.`);

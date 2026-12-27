@@ -334,39 +334,101 @@ function createKickSessionStore() {
 }
 
 async function validateStreamUpdateSuppression() {
-	const { liveEmbed, syncMessage } = requireFresh(`modules`, `streamUtils.js`);
+	const {
+		liveComponents,
+		liveEmbed,
+		offlineComponents,
+		offlineEmbed,
+		syncMessage,
+	} = requireFresh(`modules`, `streamUtils.js`);
+	const startedAt = `2026-11-08T12:00:00Z`;
+	const startUnix = Math.floor(Date.parse(startedAt) / 1000);
 	const embedOptions = {
-		provider: `Twitch`, color: 0x9146FF, name: `Streamer`, title: `Still live`,
+		color: 0x9146FF, name: `Streamer`, title: `Still live`,
 		url: `https://www.twitch.tv/streamer`, category: `Noita`, viewers: 11,
-		image: `https://example.com/preview.jpg?cacheBypass=1`, startedAt: `2026-11-08T12:00:00Z`,
+		image: `https://example.com/preview.jpg?cacheBypass=1`, startedAt,
 	};
-	const oldEmbed = liveEmbed(embedOptions).toJSON();
-	oldEmbed.footer.text = oldEmbed.footer.text.replace(/Last edited .+\.$/u, `Last edited 11/8/2026, 7:00 AM EST.`);
+	const liveBuilt = liveEmbed(embedOptions).toJSON();
+	assert(liveBuilt.fields.length === 3 &&
+		liveBuilt.fields[0].name === `Playing` && liveBuilt.fields[0].inline === true &&
+		liveBuilt.fields[1].name === `Viewers` && liveBuilt.fields[1].inline === true &&
+		liveBuilt.fields[2].name === `Started` && liveBuilt.fields[2].inline === false &&
+		liveBuilt.fields[2].value === `<t:${startUnix}:t>` &&
+		liveBuilt.footer.text === `11/8/2026`,
+	`Live stream embed did not use 2-wide Playing/Viewers, non-inline Started timestamp, and date-only footer.`);
+	const buttonsWithoutDiscord = liveComponents({ provider: `Twitch`, url: embedOptions.url, discordUrl: null });
+	assert(buttonsWithoutDiscord.length === 1 && buttonsWithoutDiscord[0].toJSON().components.length === 1 &&
+		buttonsWithoutDiscord[0].toJSON().components[0].label === `Watch Twitch`,
+	`Live stream buttons should omit Join Discord when no Discord URL is configured.`);
+	const buttonsWithDiscord = liveComponents({
+		provider: `Twitch`,
+		url: embedOptions.url,
+		discordUrl: `https://discord.gg/hachi`,
+	});
+	assert(buttonsWithDiscord.length === 1 && buttonsWithDiscord[0].toJSON().components.length === 2 &&
+		buttonsWithDiscord[0].toJSON().components[1].label === `Join Discord`,
+	`Live stream buttons should include Join Discord when a Discord URL is configured.`);
+	const crossMidnightEndedAt = new Date(`2026-11-09T06:15:00Z`);
+	const endedUnix = Math.floor(crossMidnightEndedAt.getTime() / 1000);
+	const pendingOffline = offlineEmbed({
+		provider: `Twitch`,
+		existingEmbed: liveBuilt,
+		endedAt: crossMidnightEndedAt,
+	}).toJSON();
+	assert(pendingOffline.footer.text === `11/8/2026 – 11/9/2026` &&
+		pendingOffline.fields.find(field => field.name === `Ended`)?.value === `<t:${endedUnix}:t>` &&
+		pendingOffline.fields.find(field => field.name === `Ended`)?.inline === false &&
+		pendingOffline.fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...`,
+	`Ended embed did not record a non-inline Ended timestamp, cross-midnight date range, and pending replay field.`);
+	assert(offlineComponents({ provider: `Twitch`, vodUrl: null, discordUrl: null }).length === 0,
+		`Ended stream without Discord URL or VoD should omit all link buttons.`);
+	const completedOffline = offlineEmbed({
+		provider: `Twitch`,
+		existingEmbed: pendingOffline,
+		vodUrl: `https://www.twitch.tv/videos/12345`,
+		endedAt: new Date(`2026-11-10T12:00:00Z`),
+	}).toJSON();
+	assert(completedOffline.footer.text === `11/8/2026 – 11/9/2026` &&
+		completedOffline.fields.find(field => field.name === `Ended`)?.value === `<t:${endedUnix}:t>` &&
+		!completedOffline.fields.some(field => field.name === `Replay`),
+	`Completed VoD embed should preserve Ended/footer and remove the temporary Replay field.`);
+	const completedButtons = offlineComponents({
+		provider: `Twitch`,
+		vodUrl: `https://www.twitch.tv/videos/12345`,
+		discordUrl: `https://discord.gg/hachi`,
+	});
+	assert(completedButtons[0].toJSON().components.map(button => button.label).join(`,`) ===
+		`Watch Twitch VoD,Join Discord`,
+	`Completed VoD buttons should link Watch Twitch VoD and preserve Join Discord.`);
+
 	const edits = [];
 	const message = {
 		id: `saved-alert`,
 		content: `<@&notify-role> Streamer just went live`,
-		embeds: [oldEmbed],
+		embeds: [liveBuilt],
+		components: buttonsWithoutDiscord.map(row => row.toJSON()),
 		edit: async payload => {
 			edits.push(payload);
 			message.content = payload.content;
 			message.embeds = payload.embeds.map(embed => embed.toJSON());
+			message.components = (payload.components || []).map(row => row.toJSON?.() || row);
 		},
 	};
 	const channel = { messages: { cache: new Map([[message.id, message]]) } };
 	const baseNow = Date.parse(`2026-11-08T12:10:00Z`);
-	const sync = (embed, now = baseNow) => syncMessage({
+	const sync = (embed, now = baseNow, components = buttonsWithoutDiscord) => syncMessage({
 		discordChannel: channel,
 		messageId: message.id,
 		shouldEdit: true,
 		content: message.content,
 		embed,
+		components,
 		allowedRoleId: `notify-role`,
 		now,
 		onSend: () => { throw new Error(`An existing alert should not be resent.`); },
 	});
 	await sync(liveEmbed({ ...embedOptions, image: `https://example.com/preview.jpg?cacheBypass=2` }));
-	assert(edits.length === 0, `An unchanged live alert was edited only for its footer or preview query.`);
+	assert(edits.length === 0, `An unchanged live alert was edited only for its preview query.`);
 	await sync(liveEmbed({ ...embedOptions, viewers: 12 }), baseNow);
 	assert(edits.length === 1 && edits[0].allowedMentions.roles.join(`,`) === `notify-role` &&
 		edits[0].allowedMentions.parse.length === 0,
@@ -377,6 +439,8 @@ async function validateStreamUpdateSuppression() {
 	assert(edits.length === 2, `Title or category changes must bypass the viewer-only edit throttle.`);
 	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 14 }), baseNow + 120_000 + (5 * 60 * 1000));
 	assert(edits.length === 3, `Viewer-count-only edits should resume once the 5-minute interval elapses.`);
+	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 14 }), baseNow + 120_000 + (6 * 60 * 1000), buttonsWithDiscord);
+	assert(edits.length === 4, `Button changes should bypass viewer-only throttling.`);
 }
 
 async function validateReplayWorkerBounds() {
@@ -505,6 +569,7 @@ async function validateTwitchPendingVodUpdate() {
 	const channel = {
 		id: 1,
 		channelName: `piratesoftware`,
+		discordUrl: `https://discord.gg/piratesoftware`,
 		twitchMessageId: `twitch-message-id`,
 		twitchStreamId: `stream-1`,
 		twitchNotif: true,
@@ -515,18 +580,31 @@ async function validateTwitchPendingVodUpdate() {
 	const vodLookups = [];
 	const liveSyncs = [];
 	const errors = [];
+	const initialStartUnix = Math.floor(Date.parse(`2026-10-23T08:09:00Z`) / 1000);
 	const message = {
+		id: `twitch-message-id`,
 		content: `PirateSoftware just went live`,
 		embeds: [{
 			title: `PirateSoftware is now live`,
 			url: `https://www.twitch.tv/piratesoftware`,
-			fields: [{ name: `Twitch`, value: `[Watch stream](https://www.twitch.tv/piratesoftware)` }],
-			footer: { text: `Started 10/23/2026, 4:09 AM EDT. Last edited 10/23/2026, 4:46 PM EDT.` },
+			fields: [
+				{ name: `Playing`, value: `Noita`, inline: true },
+				{ name: `Viewers`, value: `100`, inline: true },
+				{ name: `Started`, value: `<t:${initialStartUnix}:t>`, inline: false },
+			],
+			footer: { text: `10/23/2026` },
+		}],
+		components: [{
+			components: [
+				{ label: `Watch Twitch`, url: `https://www.twitch.tv/piratesoftware` },
+				{ label: `Join Discord`, url: `https://discord.gg/piratesoftware` },
+			],
 		}],
 		edit: async payload => {
 			edits.push(payload);
 			message.content = payload.content;
 			message.embeds = payload.embeds.map(embed => embed.toJSON?.() || embed);
+			message.components = (payload.components || []).map(row => row.toJSON?.() || row);
 		},
 	};
 	const discordChannel = { messages: { cache: new Map([[channel.twitchMessageId, message]]) } };
@@ -572,14 +650,24 @@ async function validateTwitchPendingVodUpdate() {
 					id: `new-twitch-message-${++newMessageCount}`,
 					content: options.content,
 					embeds: [options.embed.toJSON()],
+					components: (options.components || []).map(row => row.toJSON?.() || row),
 					edit: async payload => {
 						newMessage.content = payload.content;
 						newMessage.embeds = payload.embeds.map(embed => embed.toJSON?.() || embed);
+						newMessage.components = (payload.components || []).map(row => row.toJSON?.() || row);
 					},
 				};
 				discordChannel.messages.cache.set(newMessage.id, newMessage);
 				await options.onSend(newMessage);
+				return newMessage;
 			}
+			const existing = discordChannel.messages.cache.get(options.messageId);
+			if (existing) {
+				existing.content = options.content;
+				existing.embeds = [options.embed.toJSON()];
+				existing.components = (options.components || []).map(row => row.toJSON?.() || row);
+			}
+			return existing;
 		};
 		authTokens.getAuthTokens = () => ({ twitchAuthToken: `smoke-token` });
 		Channels.update = async (state, options) => {
@@ -592,22 +680,51 @@ async function validateTwitchPendingVodUpdate() {
 		log.error = (messageText, reason) => errors.push({ messageText, reason });
 
 		const twitchModule = requireFresh(`modules`, `getTwitch.js`);
-		const getTwitch = async client => {
-			await twitchModule.getTwitch(client);
+		let pollNow = Date.parse(`2026-10-23T12:00:00Z`);
+		const getTwitch = async (client, options = {}) => {
+			await twitchModule.getTwitch(client, undefined, { now: pollNow, ...options });
 			await twitchModule.waitForPendingReplayWork();
 		};
 		const client = {
 			guilds: { cache: new Map([[server.guildId, { name: `test guild` }]]) },
 			channels: { cache: new Map([[`twitch-discord-channel-id`, discordChannel]]) },
 		};
+		// First offline poll starts the 90-second disconnect grace window.
+		await getTwitch(client);
+		assert(edits.length === 0 && channel.twitchStreamId === `stream-1` && pendingStore.rows.size === 0,
+			`Twitch ended the stream before the 90-second disconnect grace period elapsed.`);
+
+		// Reconnecting within 90 seconds (even with a new stream ID) reuses the live alert
+		// and preserves the original Started timestamp without double-pinging.
+		pollNow += 45_000;
+		streamData = {
+			id: `stream-1-reconnected`, user_id: `user-1`, user_login: `piratesoftware`, user_name: `PirateSoftware`,
+			title: `Back after drop`, game_name: `Noita`, viewer_count: 105, started_at: `2026-10-23T12:00:40Z`,
+		};
+		await getTwitch(client);
+		assert(liveSyncs.at(-1)?.shouldEdit === true &&
+			channel.twitchMessageId === `twitch-message-id` &&
+			channel.twitchStreamId === `stream-1-reconnected` &&
+			message.embeds[0].fields.find(field => field.name === `Started`)?.value === `<t:${initialStartUnix}:t>`,
+		`Twitch reconnect within 90s did not reuse the live alert, update streamId, or preserve Started.`);
+
+		// Going offline and staying offline for 90 seconds marks the stream ended and queues VoD.
+		streamData = null;
+		pollNow += 60_000;
+		await getTwitch(client);
+		assert(edits.length === 0 && channel.twitchStreamId === `stream-1-reconnected`,
+			`Twitch ended the stream on the first offline poll after a reconnect.`);
+		pollNow += 90_000;
 		await getTwitch(client);
 		assert(edits.length === 1 && message.content === `The Twitch stream has ended.` &&
-			message.embeds[0].fields.find(field => field.name === `Twitch`)?.value === `Fetching VoD...`,
-		`Twitch did not mark the stream ended while its VoD was unavailable.`);
+			message.embeds[0].fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...` &&
+			message.components[0]?.components?.map(btn => btn.label).join(`,`) === `Join Discord`,
+		`Twitch did not mark the stream ended with Join Discord only while its VoD was unavailable.`);
 		assert(channel.twitchStreamId === null && pendingStore.rows.has(`twitch-message-id`) &&
-			pendingStore.rows.get(`twitch-message-id`).streamId === `stream-1`,
-		`Twitch did not queue the original stream for replay retries.`);
+			pendingStore.rows.get(`twitch-message-id`).streamId === `stream-1-reconnected`,
+		`Twitch did not queue the reconnected stream ID for replay retries.`);
 		const pendingFooter = message.embeds[0].footer.text;
+		const pendingEnded = message.embeds[0].fields.find(field => field.name === `Ended`)?.value;
 		await getTwitch(client);
 		assert(vodLookups.length === 2 && edits.length === 1 && pendingStore.rows.size === 1,
 			`Twitch should retry a queued VoD without repeatedly editing or queuing the message.`);
@@ -627,11 +744,13 @@ async function validateTwitchPendingVodUpdate() {
 		vodResult = { url: `https://www.twitch.tv/videos/smoke-vod`, thumbnail_url: null };
 		await getTwitch(client);
 		assert(edits.length === 2 &&
-			message.embeds[0].fields.find(field => field.name === `Twitch`)?.value ===
-			`[Watch VoD](https://www.twitch.tv/videos/smoke-vod)`,
-		`Twitch did not replace the pending status after finding a VoD.`);
-		assert(message.embeds[0].footer.text === pendingFooter,
-			`Twitch changed its recorded end time when the VoD became available.`);
+			!message.embeds[0].fields.some(field => field.name === `Replay`) &&
+			message.components[0]?.components?.map(btn => btn.label).join(`,`) === `Watch Twitch VoD,Join Discord` &&
+			message.components[0]?.components?.[0]?.url === `https://www.twitch.tv/videos/smoke-vod`,
+		`Twitch did not replace the pending status with a Watch Twitch VoD button after finding a VoD.`);
+		assert(message.embeds[0].footer.text === pendingFooter &&
+			message.embeds[0].fields.find(field => field.name === `Ended`)?.value === pendingEnded,
+		`Twitch changed its recorded end time when the VoD became available.`);
 		assert(pendingStore.rows.size === 0 && channel.twitchStreamId === `stream-2` &&
 			newLiveMessage.content.includes(`just went live`),
 		`Completing an older Twitch replay changed the new live announcement or left the queue uncleared.`);
@@ -655,11 +774,11 @@ async function validateTwitchPendingVodUpdate() {
 		vodResult = { retryable: true, url: null };
 		await getTwitch(client);
 		assert(pendingStore.rows.has(`new-twitch-message-1`) &&
-			newLiveMessage.embeds[0].fields.find(field => field.name === `Twitch`)?.value === `Fetching VoD...`,
+			newLiveMessage.embeds[0].fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...`,
 		`A Twitch provider error should defer the expired replay cutoff.`);
 		vodResult = null;
 		await getTwitch(client);
-		assert(newLiveMessage.embeds[0].fields.find(field => field.name === `Twitch`)?.value ===
+		assert(newLiveMessage.embeds[0].fields.find(field => field.name === `Replay`)?.value ===
 			`No VoD available` && newLiveMessage.embeds[0].footer.text === endedFooter &&
 			!pendingStore.rows.has(`new-twitch-message-1`) && channel.twitchStreamId === `stream-3`,
 		`Twitch did not finish an expired replay without changing the current live stream.`);
@@ -669,7 +788,7 @@ async function validateTwitchPendingVodUpdate() {
 		twitchIdentity.getTwitchUsers = async () => new Map();
 		const twitchWithoutUsersModule = requireFresh(`modules`, `getTwitch.js`);
 		const getTwitchWithoutUsers = async pollClient => {
-			await twitchWithoutUsersModule.getTwitch(pollClient);
+			await twitchWithoutUsersModule.getTwitch(pollClient, undefined, { now: pollNow });
 			await twitchWithoutUsersModule.waitForPendingReplayWork();
 		};
 		await getTwitchWithoutUsers(client);
@@ -754,10 +873,12 @@ async function validateKickChannelRouting() {
 			fields: [{ name: `Kick`, value: `[Watch stream](https://kick.com/old_kick_name)` }],
 			footer: { text: `Started 10/23/2026, 4:09 AM EDT. Last edited 10/23/2026, 4:46 PM EDT.` },
 		}],
+		components: [],
 		edit: async payload => {
 			edits.push(payload);
 			message.content = payload.content;
 			message.embeds = payload.embeds.map(embed => embed.toJSON?.() || embed);
+			message.components = (payload.components || []).map(row => row.toJSON?.() || row);
 		},
 	};
 	const messageMap = new Map([[message.id, message]]);
@@ -816,16 +937,24 @@ async function validateKickChannelRouting() {
 					id: `new-kick-message-${++newMessageCount}`,
 					content: options.content,
 					embeds: [options.embed.toJSON()],
+					components: (options.components || []).map(row => row.toJSON?.() || row),
 					edit: async payload => {
 						newMessage.content = payload.content;
 						newMessage.embeds = payload.embeds.map(embed => embed.toJSON?.() || embed);
+						newMessage.components = (payload.components || []).map(row => row.toJSON?.() || row);
 					},
 				};
 				messageMap.set(newMessage.id, newMessage);
 				await options.onSend(newMessage);
 				return newMessage;
 			}
-			return messageMap.get(options.messageId);
+			const existing = messageMap.get(options.messageId);
+			if (existing) {
+				existing.content = options.content;
+				existing.embeds = [options.embed.toJSON()];
+				existing.components = (options.components || []).map(row => row.toJSON?.() || row);
+			}
+			return existing;
 		};
 		authTokens.getAuthTokens = () => ({ kickAuthToken: `test-token` });
 		Channels.update = async (state, options) => {
@@ -841,19 +970,25 @@ async function validateKickChannelRouting() {
 		log.warn = messageText => warnings.push(messageText);
 
 		const kickModule = requireFresh(`modules`, `getKick.js`);
-		const getKick = async client => {
-			await kickModule.getKick(client);
+		let pollNow = Date.parse(`2026-10-23T12:00:00Z`);
+		const getKick = async (client, options = {}) => {
+			await kickModule.getKick(client, undefined, { now: pollNow, ...options });
 			await kickModule.waitForPendingReplayWork();
 		};
 		const client = {
 			guilds: { cache: new Map([[server.guildId, { name: `test guild` }]]) },
 			channels: { cache: new Map([[`discord-channel-id`, discordChannel]]) },
 		};
+		// First offline poll starts the 90-second disconnect grace window.
 		await getKick(client);
 		assert(polledNames[0].join(`,`) === `old_kick_name`, `Kick polled a channel with notifications disabled.`);
+		assert(edits.length === 0 && channel.kickIsLive === true && pendingStore.rows.size === 0,
+			`Kick ended the stream before the 90-second disconnect grace period elapsed.`);
+		pollNow += 90_000;
+		await getKick(client);
 		assert(vodLookups.join(`,`) === `current_kick_name`, `Kick VoD lookup did not use Kick's resolved slug.`);
 		assert(edits.length === 1 && message.content === `The Kick stream has ended.` &&
-			message.embeds[0].fields.find(field => field.name === `Kick`)?.value === `Fetching VoD...`,
+			message.embeds[0].fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...`,
 		`Kick did not mark the stream ended while the VoD was unavailable.`);
 		assert(channel.kickIsLive === false && pendingStore.rows.has(message.id) &&
 			pendingStore.rows.get(message.id).startLabel === `10/23/2026, 4:09 AM EDT`,
@@ -875,15 +1010,17 @@ async function validateKickChannelRouting() {
 		};
 		await getKick(client);
 		assert(edits.length === 2 &&
-			message.embeds[0].fields.find(field => field.name === `Kick`)?.value ===
-			`[Watch VoD](https://kick.com/current_kick_name/videos/test-vod)`,
-		`Kick did not replace the pending status after finding a VoD.`);
+			!message.embeds[0].fields.some(field => field.name === `Replay`) &&
+			message.components[0]?.components?.[0]?.label === `Watch Kick VoD` &&
+			message.components[0]?.components?.[0]?.url === `https://kick.com/current_kick_name/videos/test-vod`,
+		`Kick did not replace the pending status with a Watch Kick VoD button after finding a VoD.`);
 		assert(message.embeds[0].footer.text === pendingFooter,
 			`Kick changed its recorded end time when the VoD became available.`);
 		assert(pendingStore.rows.size === 0 && channel.kickIsLive === false,
 			`Kick did not remove the completed replay queue entry.`);
-		message.embeds[0].fields.find(field => field.name === `Kick`).value = `Fetching VoD...`;
+		message.embeds[0].fields.push({ name: `Replay`, value: `Fetching VoD...`, inline: false });
 		message.embeds[0].url = null;
+		message.components = [];
 		vodResult = null;
 		await pendingStore.findCreateFind({
 			where: { messageId: message.id },
@@ -899,11 +1036,11 @@ async function validateKickChannelRouting() {
 		vodResult = { retryable: true, url: null };
 		await getKick(client);
 		assert(pendingStore.rows.has(message.id) &&
-			message.embeds[0].fields.find(field => field.name === `Kick`)?.value === `Fetching VoD...`,
+			message.embeds[0].fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...`,
 		`A Kick provider error should defer the expired replay cutoff.`);
 		vodResult = null;
 		await getKick(client);
-		assert(message.embeds[0].fields.find(field => field.name === `Kick`)?.value ===
+		assert(message.embeds[0].fields.find(field => field.name === `Replay`)?.value ===
 			`No VoD available` && message.embeds[0].footer.text === pendingFooter &&
 			pendingStore.rows.size === 0,
 		`Kick did not finish an expired replay while preserving its end time.`);
@@ -923,6 +1060,7 @@ async function validateKickChannelRouting() {
 				url: `https://kick.com/old_kick_name`,
 				fields: [{ name: `Kick`, value: `[Watch stream](https://kick.com/old_kick_name)` }],
 			}],
+			components: [],
 		});
 		Object.assign(channel, { kickIsLive: true, kickMessageId: message.id });
 		vodLookups.splice(0);
@@ -954,9 +1092,12 @@ async function validateKickChannelRouting() {
 				fields: [{ name: `Kick`, value: `[Watch stream](https://kick.com/old_kick_name)` }],
 				footer: { text: `Started 10/23/2026, 4:09 AM EDT. Last edited 10/23/2026, 4:46 PM EDT.` },
 			}],
+			components: [],
 		});
 		Object.assign(channel, { kickIsLive: true, kickMessageId: message.id });
 		vodLookups.splice(0);
+		await getKick(client);
+		pollNow += 90_000;
 		await getKick(client);
 		assert(polledNames.at(-1).length === 0, `A bound Kick channel should be polled by ID instead of its stale slug.`);
 		assert(vodLookups.join(`,`) === `current_kick_name`, `A bound Kick channel should use its ID-resolved slug for VoD.`);
@@ -972,6 +1113,7 @@ async function validateKickChannelRouting() {
 				fields: [{ name: `Kick`, value: `[Watch stream](https://kick.com/old_kick_name)` }],
 				footer: { text: `Started 10/23/2026, 4:09 AM EDT. Last edited 10/23/2026, 4:46 PM EDT.` },
 			}],
+			components: [],
 		});
 		Object.assign(channel, { kickIsLive: true, kickMessageId: message.id });
 		vodResult = null;
@@ -997,18 +1139,38 @@ async function validateKickChannelRouting() {
 			message.content === `The Kick stream has ended.` && pendingStore.rows.has(message.id),
 		`A new Kick stream reused an ended announcement instead of sending a new one.`);
 		const newLiveMessage = messageMap.get(channel.kickMessageId);
+		const newLiveStartUnix = Math.floor(Date.parse(`2026-10-23T20:00:10Z`) / 1000);
 		assert(kickSessionStore.rows.get(channel.id)?.messageId === newLiveMessage.id &&
 			new Date(kickSessionStore.rows.get(channel.id).startTime).getTime() ===
 			Date.parse(`2026-10-23T20:00:10Z`),
 		`Kick did not persist the exact start time beside the active announcement.`);
+
+		// A brief Kick disconnect (<90s) followed by a new start_time reuses the live
+		// alert, keeps original Started, and updates KickLiveSessions to the reconnect.
+		channelsById.get(`42`).stream.is_live = false;
+		pollNow += 60_000;
+		await getKick(client);
+		assert(channel.kickIsLive === true && channel.kickMessageId === `new-kick-message-1` &&
+			!pendingStore.rows.has(`new-kick-message-1`),
+		`Kick ended a live announcement during the 90-second grace window.`);
+		channelsById.get(`42`).stream.is_live = true;
+		channelsById.get(`42`).stream.start_time = `2026-10-23T20:00:25Z`;
+		pollNow += 45_000;
+		await getKick(client);
+		assert(liveSync?.shouldEdit === true &&
+			channel.kickMessageId === `new-kick-message-1` &&
+			newLiveMessage.embeds[0].fields.find(field => field.name === `Started`)?.value === `<t:${newLiveStartUnix}:t>` &&
+			new Date(kickSessionStore.rows.get(channel.id).startTime).getTime() ===
+			Date.parse(`2026-10-23T20:00:25Z`),
+		`Kick reconnect within 90s did not reuse the alert, preserve Started, or update the session start time.`);
+
 		vodResult = {
 			url: `https://kick.com/current_kick_name/videos/test-vod`,
 			startTime: `2026-10-23 08:09:00`,
 		};
 		await getKick(client);
 		assert(pendingStore.rows.size === 0 &&
-			message.embeds[0].fields.find(field => field.name === `Kick`)?.value ===
-			`[Watch VoD](https://kick.com/current_kick_name/videos/test-vod)` &&
+			message.components[0]?.components?.[0]?.url === `https://kick.com/current_kick_name/videos/test-vod` &&
 			newLiveMessage.content.includes(`just went live`),
 		`Kick did not finish an older replay while preserving the new live announcement.`);
 		vodResult = null;
@@ -1020,12 +1182,12 @@ async function validateKickChannelRouting() {
 			pendingStore.rows.has(newLiveMessage.id) &&
 			channel.kickMessageId === `new-kick-message-2` &&
 			new Date(pendingStore.rows.get(newLiveMessage.id).providerStartTime).getTime() ===
-			Date.parse(`2026-10-23T20:00:10Z`) &&
+			Date.parse(`2026-10-23T20:00:25Z`) &&
 			vodLookupArguments.at(-1)?.providerStartTime,
 		`Kick did not retain the prior replay when a stream restarted between polls.`);
 		pendingStore.rows.get(newLiveMessage.id).endedAt = new Date(Date.now() - 6 * 60 * 60 * 1000 - 1000);
 		await getKick(client);
-		assert(newLiveMessage.embeds[0].fields.find(field => field.name === `Kick`)?.value ===
+		assert(newLiveMessage.embeds[0].fields.find(field => field.name === `Replay`)?.value ===
 			`No VoD available` && !pendingStore.rows.has(newLiveMessage.id) && channel.kickIsLive,
 		`The expired Kick replay changed the current live stream or stayed pending.`);
 
@@ -1263,24 +1425,108 @@ async function validateConcurrentStreamIdentityWrites() {
 	}
 }
 
-function validateStreamListProviderNames() {
-	const { buildChannelList } = requireFresh(`commands`, `globalCommands`, `utility`, `stream.js`);
-	const channels = [{
-		id: 101,
-		channelName: `shared_name`,
-		isSelf: false,
-		twitchNotif: true,
-		kickNotif: true,
-	}];
+async function validateStreamListProviderNames() {
+	const { PermissionFlagsBits } = require(`discord.js`);
+	const { Channels, StreamChannelIdentities } = require(resolveProject(`database`, `dbObjects.js`));
+	const originalFindAll = Channels.findAll;
+	const originalFindOne = Channels.findOne;
+	const originalIdentitiesFindAll = StreamChannelIdentities.findAll;
+	const streamCommand = requireFresh(`commands`, `globalCommands`, `utility`, `stream.js`);
+	const channels = [
+		{
+			id: 101,
+			channelName: `shared_name`,
+			isSelf: false,
+			twitchNotif: true,
+			kickNotif: true,
+		},
+		{
+			id: 102,
+			channelName: `kenji`,
+			twitchUsername: `kenji_tv`,
+			kickUsername: `kenji_kick`,
+			isSelf: true,
+			twitchNotif: true,
+			kickNotif: true,
+		},
+	];
 	const twitchIdentities = new Map([[101, { currentName: `new_twitch_name` }]]);
 	const kickIdentities = new Map([[101, { currentName: `new_kick_name` }]]);
-	const lines = buildChannelList(channels, twitchIdentities, kickIdentities);
+	const lines = streamCommand.buildChannelList(channels, twitchIdentities, kickIdentities);
 
-	assert(lines.length === 1 && lines[0].includes(`shared_name`),
+	assert(lines.length === 2 && lines[0].includes(`shared_name`),
 		`/stream list should keep one configured row with its saved alias.`);
 	assert(lines[0].includes(`Twitch`) && lines[0].includes(`new_twitch_name`) &&
 		lines[0].includes(`Kick`) && lines[0].includes(`new_kick_name`),
 	`/stream list should show each platform's independently updated name.`);
+	assert(lines[1].includes(`kenji`) && lines[1].includes(`kenji_tv`) && lines[1].includes(`kenji_kick`),
+		`/stream list should display configured per-platform usernames before IDs are captured.`);
+
+	try {
+		Channels.findAll = async () => channels;
+		Channels.findOne = async ({ where }) => channels.find(chan => chan.channelName === where.channelName) || null;
+		StreamChannelIdentities.findAll = async ({ where }) => {
+			if (where.provider === `twitch`) {
+				return [{ channelId: 101, provider: `twitch`, providerUserId: `t-101`, currentName: `new_twitch_name` }];
+			}
+			if (where.provider === `kick`) {
+				return [{ channelId: 101, provider: `kick`, providerUserId: `k-101`, currentName: `new_kick_name` }];
+			}
+			return [];
+		};
+		let choices = null;
+		await streamCommand.autocomplete({
+			guildId: `test-guild`,
+			memberPermissions: { has: flag => flag === PermissionFlagsBits.ManageGuild },
+			options: { getFocused: () => ({ name: `name`, value: `kenji_tv` }) },
+			respond: async result => { choices = result; },
+		});
+		assert(choices?.length === 1 && choices[0].value === `kenji` && choices[0].name.includes(`Twitch: kenji_tv`),
+			`/stream autocomplete did not match a saved entry by its platform-specific username.`);
+		await streamCommand.autocomplete({
+			guildId: `test-guild`,
+			memberPermissions: { has: flag => flag === PermissionFlagsBits.ManageGuild },
+			options: { getFocused: () => ({ name: `name`, value: `new_kick_name` }) },
+			respond: async result => { choices = result; },
+		});
+		assert(choices?.length === 1 && choices[0].value === `shared_name` &&
+			choices[0].name.includes(`Twitch: new_twitch_name`) && choices[0].name.includes(`Kick: new_kick_name`),
+		`/stream autocomplete did not match a saved entry by its tracked renamed Kick username.`);
+		await streamCommand.autocomplete({
+			guildId: `test-guild`,
+			memberPermissions: { has: () => false },
+			options: { getFocused: () => ({ name: `name`, value: `` }) },
+			respond: async result => { choices = result; },
+		});
+		assert(Array.isArray(choices) && choices.length === 0,
+			`/stream autocomplete exposed saved stream entries without Manage Server.`);
+
+		let editReply = null;
+		const makeAddInteraction = (id, optionValues) => ({
+			id,
+			guild: { id: `test-guild` },
+			user: { id: `mod-1` },
+			memberPermissions: { has: flag => flag === PermissionFlagsBits.ManageGuild },
+			options: {
+				getSubcommand: () => `add`,
+				getString: key => optionValues[key] ?? null,
+			},
+			reply: async payload => { editReply = payload; },
+		});
+		await streamCommand.execute(makeAddInteraction(`edit-keep`, { name: `shared_name`, kick: `new_kick_name` }));
+		assert(editReply?.content?.includes(`Twitch Username: **new_twitch_name**`) &&
+			editReply.content.includes(`Kick Username: **new_kick_name**`) &&
+			!editReply.content.includes(`Submitting will re-link`),
+		`/stream add edit should show tracked renamed usernames and avoid re-linking when unchanged.`);
+		await streamCommand.execute(makeAddInteraction(`edit-rebind`, { name: `shared_name`, kick: `different_kick` }));
+		assert(editReply?.content?.includes(`Kick Username: **different_kick**`) &&
+			editReply.content.includes(`Submitting will re-link Kick`),
+		`/stream add edit should indicate re-linking when a genuinely different username is provided.`);
+	} finally {
+		Channels.findAll = originalFindAll;
+		Channels.findOne = originalFindOne;
+		StreamChannelIdentities.findAll = originalIdentitiesFindAll;
+	}
 }
 
 async function validateProviderIdentityLookups() {
@@ -1295,7 +1541,7 @@ async function validateProviderIdentityLookups() {
 			if (parsed.hostname === `api.twitch.tv`) {
 				return { ok: true, json: async () => ({ data: [
 					{ id: `42`, login: `new_twitch_name` },
-					{ id: `55`, login: `fresh_name` },
+					{ id: `55`, login: `fresh_twitch_override` },
 					{ id: `999`, login: `unrelated_name` },
 				] }) };
 			}
@@ -1307,13 +1553,14 @@ async function validateProviderIdentityLookups() {
 
 		const twitchUsers = await getTwitchUsers([
 			{ id: 1, channelName: `old_twitch_name` },
-			{ id: 2, channelName: `fresh_name` },
+			{ id: 2, channelName: `fresh_name`, twitchUsername: `fresh_twitch_override` },
 			{ id: 3, channelName: `missing_name` },
 		], new Map([[1, { providerUserId: `42` }]]), `client`, `token`);
 		const twitchRequest = requestedUrls.find(url => url.hostname === `api.twitch.tv`);
 		assert(twitchRequest.searchParams.getAll(`id`).includes(`42`) &&
-			!twitchRequest.searchParams.getAll(`login`).includes(`old_twitch_name`),
-		`Twitch should resolve previously saved accounts by ID after their login changes.`);
+			!twitchRequest.searchParams.getAll(`login`).includes(`old_twitch_name`) &&
+			twitchRequest.searchParams.getAll(`login`).includes(`fresh_twitch_override`),
+		`Twitch should resolve saved accounts by ID and unbound accounts by configured Twitch username.`);
 		assert(twitchUsers.get(1)?.login === `new_twitch_name` && twitchUsers.get(2)?.id === `55` && !twitchUsers.has(3),
 			`Twitch identity lookup matched an unrequested account or lost a resolved account.`);
 
