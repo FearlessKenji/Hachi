@@ -619,6 +619,176 @@ async function runSecurityReliabilityTests(test) {
 			ReactionRoleMessages.findOne = originals.reactionRoleFindOne;
 		}
 	});
+
+	await test(`birthday board Set Upcoming Card flow, display names, and name-change refresh handlers work`, async () => {
+		const {
+			BirthdayCards,
+			BirthdayConfigs,
+			BirthdayUsers,
+		} = require(`../database/dbObjects.js`);
+		const freshRequire = relativePath => {
+			const resolved = require.resolve(relativePath);
+			delete require.cache[resolved];
+			return require(resolved);
+		};
+		const { buildUpcomingReminderContent } = freshRequire(`../utils/birthdays/parsing.js`);
+		const birthdayCommand = freshRequire(`../commands/globalCommands/utility/birthday.js`);
+		const guildMemberUpdate = freshRequire(`../events/guildMemberUpdate.js`);
+		const userUpdate = freshRequire(`../events/userUpdate.js`);
+
+		const reminderText = buildUpcomingReminderContent(
+			{ weekRoleId: null },
+			[{ day: 10, daysAway: 14, month: 1, userId: `u-1` }],
+			new Map([[`u-1`, `Learning_to_adult`]]),
+		);
+		assert(reminderText.includes(`Learning\\_to\\_adult`) && !reminderText.includes(`<@u-1>`),
+			`Upcoming birthday reminder should display escaped server names instead of raw user mentions.`);
+
+		const originals = {
+			cardFindAll: BirthdayCards.findAll,
+			configFindAll: BirthdayConfigs.findAll,
+			configFindByPk: BirthdayConfigs.findByPk,
+			configFindOne: BirthdayConfigs.findOne,
+			userFindAll: BirthdayUsers.findAll,
+			userFindOne: BirthdayUsers.findOne,
+		};
+
+		try {
+			const now = new Date();
+			const soon = new Date(now.getTime() + 5 * 24 * 60 * 60 * 1000);
+			const upcomingMonth = soon.getUTCMonth() + 1;
+			const upcomingDay = soon.getUTCDate();
+
+			BirthdayConfigs.findOne = async () => ({ guildId: `g1`, timezone: `UTC` });
+			BirthdayUsers.findAll = async () => [
+				{ day: upcomingDay, guildId: `g1`, leftAt: null, month: upcomingMonth, userId: `member-1` },
+			];
+			BirthdayCards.findAll = async () => [];
+
+			const fakeGuild = {
+				id: `g1`,
+				members: {
+					cache: new Map([[`member-1`, { displayName: `Learningtoadult95`, id: `member-1`, user: { id: `member-1`, username: `learning` } }]]),
+					fetch: async () => null,
+				},
+			};
+
+			// Non-managers are blocked from Set Upcoming Card.
+			let deniedReply = null;
+			await birthdayCommand.handleComponent({
+				customId: `birthday:panel:setCard`,
+				guild: fakeGuild,
+				memberPermissions: { has: () => false },
+				reply: async payload => { deniedReply = payload; },
+				user: { id: `regular-user` },
+			});
+			assert(deniedReply?.content?.includes(`Manage Server`),
+				`Set Upcoming Card must require Manage Server.`);
+
+			// Managers receive the uncarded upcoming picker, and picking opens the card modal.
+			let pickerReply = null;
+			await birthdayCommand.handleComponent({
+				customId: `birthday:panel:setCard`,
+				guild: fakeGuild,
+				memberPermissions: { has: flag => flag === PermissionFlagsBits.ManageGuild },
+				reply: async payload => { pickerReply = payload; },
+				user: { id: `manager-1` },
+			});
+			assert(pickerReply?.components?.[0]?.toJSON?.()?.components?.[0]?.custom_id === `birthday:panel:setCardSelect`,
+				`Set Upcoming Card did not open the upcoming birthday select menu for managers.`);
+
+			let cardModal = null;
+			await birthdayCommand.handleComponent({
+				customId: `birthday:panel:setCardSelect`,
+				guild: fakeGuild,
+				memberPermissions: { has: flag => flag === PermissionFlagsBits.ManageGuild },
+				showModal: async modal => { cardModal = modal.toJSON(); },
+				user: { id: `manager-1` },
+				values: [`member-1`],
+			});
+			assert(cardModal?.custom_id === `birthday:panel:setCardModal:member-1` &&
+				cardModal.title.includes(`Learningtoadult95`),
+			`Selecting an upcoming birthday did not open the Set Card modal for that member.`);
+
+			// GuildMemberUpdate / UserUpdate skip unchanged names with zero DB calls.
+			let dbTouched = false;
+			BirthdayConfigs.findByPk = async () => {
+				dbTouched = true;
+				return null;
+			};
+			BirthdayUsers.findAll = async () => {
+				dbTouched = true;
+				return [];
+			};
+			await guildMemberUpdate.execute(
+				{ displayName: `Same`, partial: false },
+				{ client: {}, displayName: `Same`, guild: { id: `g1` }, id: `member-1` },
+			);
+			await userUpdate.execute(
+				{ globalName: `Same`, partial: false, username: `same` },
+				{ client: {}, globalName: `Same`, id: `member-1`, username: `same` },
+			);
+			assert(!dbTouched, `Unchanged display-name/username updates should not query the database.`);
+
+			// Changed displayName on a board-visible member edits the existing board in place.
+			const boardEdits = [];
+			const boardConfig = {
+				boardChannelId: `board-chan`,
+				boardMessageId: `board-msg`,
+				boardOnlyWhenUpcoming: false,
+				channelId: `board-chan`,
+				dayRoleId: null,
+				guildId: `g1`,
+				timezone: `UTC`,
+			};
+			BirthdayConfigs.findByPk = async () => boardConfig;
+			BirthdayConfigs.findAll = async () => [boardConfig];
+			BirthdayUsers.findOne = async () => ({ day: upcomingDay, guildId: `g1`, leftAt: null, month: upcomingMonth, userId: `member-1` });
+			BirthdayUsers.findAll = async () => [{ day: upcomingDay, guildId: `g1`, leftAt: null, month: upcomingMonth, userId: `member-1` }];
+			const boardChannel = {
+				messages: {
+					fetch: async () => ({
+						edit: async payload => { boardEdits.push(payload); },
+						id: `board-msg`,
+					}),
+				},
+				send: async () => { throw new Error(`Display-name refresh should edit in place.`); },
+			};
+			const refreshClient = {
+				guilds: {
+					cache: new Map([[`g1`, {
+						channels: { cache: new Map([[`board-chan`, boardChannel]]) },
+						id: `g1`,
+						members: {
+							cache: new Map([[`member-1`, { displayName: `RenamedMember`, id: `member-1`, user: { username: `renamed` } }]]),
+							fetch: async () => null,
+						},
+						name: `Test Guild`,
+					}]]),
+				},
+			};
+			await guildMemberUpdate.execute(
+				{ displayName: `OldName`, partial: false },
+				{ client: refreshClient, displayName: `RenamedMember`, guild: { id: `g1` }, id: `member-1` },
+			);
+			assert(boardEdits.length === 1 &&
+				boardEdits[0].embeds[0].toJSON().fields[1].value.includes(`RenamedMember`),
+			`GuildMemberUpdate did not refresh the Birthday Board in place with the new display name.`);
+			await userUpdate.execute(
+				{ globalName: `OldName`, partial: false, username: `old` },
+				{ client: refreshClient, globalName: `RenamedMember`, id: `member-1`, username: `renamed` },
+			);
+			assert(boardEdits.length === 2,
+				`UserUpdate did not refresh the Birthday Board in place after a global name change.`);
+		} finally {
+			BirthdayCards.findAll = originals.cardFindAll;
+			BirthdayConfigs.findAll = originals.configFindAll;
+			BirthdayConfigs.findByPk = originals.configFindByPk;
+			BirthdayConfigs.findOne = originals.configFindOne;
+			BirthdayUsers.findAll = originals.userFindAll;
+			BirthdayUsers.findOne = originals.userFindOne;
+		}
+	});
 }
 
 module.exports = { runSecurityReliabilityTests };

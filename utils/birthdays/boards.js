@@ -8,6 +8,7 @@ function getDbObjects() {
 const { error, info, warn } = require(`../writeLog.js`);
 const {
 	MAX_PENDING_BOARD_WARNINGS,
+	UPCOMING_BIRTHDAY_DAYS,
 	buildBirthdayBoardPayload,
 	getBirthdayChannelId,
 	getBirthdayGuild,
@@ -344,6 +345,63 @@ async function refreshBirthdayBoardsForUser(client, userId) {
 	return results.filter(outcome => outcome === `updated` || outcome === `posted`).length;
 }
 
+function isBirthdayVisibleOnBoard(birthday, now) {
+	const daysAway = Math.floor(getNextBirthdayDate(now, birthday).diff(now.startOf(`day`), `days`).days);
+	return daysAway >= 0 && daysAway <= UPCOMING_BIRTHDAY_DAYS;
+}
+
+async function refreshBirthdayBoardForDisplayNameChange(client, guildId, userId) {
+	const config = await getDbObjects().BirthdayConfigs.findByPk(guildId);
+	if (!config?.boardMessageId || !config.timezone) {
+		return false;
+	}
+	const birthday = await getDbObjects().BirthdayUsers.findOne({
+		raw: true,
+		where: { guildId, userId, leftAt: null },
+	});
+	if (!birthday) {
+		return false;
+	}
+	const now = DateTime.now().setZone(config.timezone);
+	if (!now.isValid || !isBirthdayVisibleOnBoard(birthday, now)) {
+		return false;
+	}
+	const outcome = await refreshBirthdayBoard(client, config, now, { inPlace: true }).catch(err => {
+		warn(`Failed to refresh birthday board after display-name change in guild ${guildId}:`, err);
+		return null;
+	});
+	return outcome === `updated` || outcome === `posted`;
+}
+
+async function refreshBirthdayBoardsForUserDisplayNameChange(client, userId) {
+	const birthdays = await getDbObjects().BirthdayUsers.findAll({
+		raw: true,
+		where: { userId, leftAt: null },
+	});
+	if (!birthdays.length) {
+		return 0;
+	}
+	const birthdayByGuild = new Map(birthdays.map(birthday => [birthday.guildId, birthday]));
+	const configs = await getDbObjects().BirthdayConfigs.findAll({
+		where: {
+			boardMessageId: { [Op.ne]: null },
+			guildId: { [Op.in]: [...birthdayByGuild.keys()] },
+		},
+	});
+	const results = await Promise.all(configs.map(async config => {
+		const birthday = birthdayByGuild.get(config.guildId);
+		const now = DateTime.now().setZone(config.timezone || ``);
+		if (!birthday || !now.isValid || !isBirthdayVisibleOnBoard(birthday, now)) {
+			return false;
+		}
+		return refreshBirthdayBoard(client, config, now, { inPlace: true }).catch(err => {
+			warn(`Failed to refresh birthday board after username change in guild ${config.guildId}:`, err);
+			return false;
+		});
+	}));
+	return results.filter(outcome => outcome === `updated` || outcome === `posted`).length;
+}
+
 async function refreshBirthdayBoardForMembership(client, guildId) {
 	await refreshPendingBirthdayBoard(client, guildId);
 }
@@ -352,7 +410,9 @@ module.exports = {
 	getBirthdayBoardRefreshAction,
 	markBirthdayBoardDirty,
 	refreshBirthdayBoard,
+	refreshBirthdayBoardForDisplayNameChange,
 	refreshBirthdayBoardForMembership,
 	refreshBirthdayBoardsForUser,
+	refreshBirthdayBoardsForUserDisplayNameChange,
 	retryPendingBirthdayBoardWork,
 };

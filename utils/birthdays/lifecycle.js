@@ -13,12 +13,13 @@ const {
 	MAX_IMMEDIATE_ANNOUNCEMENT_RECORDS,
 	MEMBERSHIP_FETCH_BATCH_SIZE,
 	UPCOMING_BIRTHDAY_DAYS,
-	buildCreateCardButton,
 	buildDayContent,
 	buildUpcomingReminderContent,
 	fetchBirthdayCardsForUsers,
 	fetchBirthdaysForDate,
+	fetchMemberDisplay,
 	getBirthdayChannelId,
+	getBirthdayGuild,
 	getBirthdayNotificationUserIds,
 	getNewBirthdayAnnouncementAction,
 	getNextBirthdayDate,
@@ -68,6 +69,22 @@ async function markBirthdayEntries(entries, field, valueForEntry) {
 	)));
 }
 
+async function resolveDisplayNamesByUserId(client, guildId, userIds) {
+	const uniqueIds = [...new Set(userIds.filter(Boolean))];
+	if (!uniqueIds.length) {
+		return new Map();
+	}
+	const guild = await getBirthdayGuild(client, guildId);
+	if (!guild) {
+		return new Map();
+	}
+	const pairs = await Promise.all(uniqueIds.map(async userId => {
+		const display = await fetchMemberDisplay(guild, userId);
+		return [userId, display.displayName];
+	}));
+	return new Map(pairs);
+}
+
 async function sendPendingUpcomingBirthdayReminders(client, config, now, maxDays = UPCOMING_BIRTHDAY_DAYS) {
 	const birthdays = await getDbObjects().BirthdayUsers.findAll({
 		order: [[`month`, `ASC`], [`day`, `ASC`], [`userId`, `ASC`]],
@@ -80,13 +97,17 @@ async function sendPendingUpcomingBirthdayReminders(client, config, now, maxDays
 		return false;
 	}
 
+	const displayNamesByUserId = await resolveDisplayNamesByUserId(
+		client,
+		config.guildId,
+		entries.map(entry => entry.userId),
+	);
 	const sent = await sendBirthdayMessage(client, config, getBirthdayChannelId(config, `week`), {
 		allowedMentions: {
 			roles: config.weekRoleId ? [config.weekRoleId] : [],
 			users: [],
 		},
-		components: [buildCreateCardButton()],
-		content: buildUpcomingReminderContent(config, entries),
+		content: buildUpcomingReminderContent(config, entries, displayNamesByUserId),
 	});
 
 	if (!sent) {
@@ -128,6 +149,12 @@ async function sendPendingBirthdayAnnouncements(client, config, now, { immediate
 		!card.notificationDeliveredAt && card.deliveryGuildId === config.guildId,
 	);
 	const notifyingUserIds = getBirthdayNotificationUserIds(birthdays, cards, config.guildId);
+	const unpingedUserIds = birthdays
+		.map(birthday => birthday.userId)
+		.filter(userId => !notifyingUserIds.includes(userId));
+	const displayNamesByUserId = unpingedUserIds.length ?
+		await resolveDisplayNamesByUserId(client, config.guildId, unpingedUserIds) :
+		null;
 	let sent = false;
 
 	try {
@@ -136,7 +163,10 @@ async function sendPendingBirthdayAnnouncements(client, config, now, { immediate
 				roles: config.dayRoleId ? [config.dayRoleId] : [],
 				users: notifyingUserIds,
 			},
-			content: buildDayContent(config, birthdays, cards),
+			content: buildDayContent(config, birthdays, cards, {
+				displayNamesByUserId,
+				notifyingUserIds,
+			}),
 		});
 	} catch (err) {
 		warn(`Birthday announcement failed for guild ${config.guildId}; selecting fallback card delivery servers.`, err);
