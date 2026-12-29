@@ -38,8 +38,10 @@ const {
 const {
 	getBirthdayBoardRefreshAction,
 	refreshBirthdayBoard,
+	refreshBirthdayBoardForDisplayNameChange,
 	refreshBirthdayBoardForMembership,
 	refreshBirthdayBoardsForUser,
+	refreshBirthdayBoardsForUserDisplayNameChange,
 	retryPendingBirthdayBoardWork,
 } = require(`./birthdays/boards.js`);
 const {
@@ -79,8 +81,10 @@ module.exports = {
 	parseHour,
 	parseMonth,
 	refreshBirthdayBoard,
+	refreshBirthdayBoardForDisplayNameChange,
 	refreshBirthdayBoardForMembership,
 	refreshBirthdayBoardsForUser,
+	refreshBirthdayBoardsForUserDisplayNameChange,
 	reconcileStoredBirthdayMemberships,
 	retryPendingBirthdayBoardWork,
 	runBirthdayMaintenance,

@@ -2,6 +2,22 @@
 
 Notable changes to Hachi are documented here.
 
+## v3.16.1 - 2026-12-29
+
+### Added
+
+- Added `Create a Card` (RecoCards link) and `Set Upcoming Card` (Manage Server dropdown + modal flow) buttons to the Birthday Board whenever upcoming birthdays do not yet have a card attached, and renamed `Set / Update Birthday` to `Set / Update Your Birthday`.
+- Added `events/guildMemberUpdate.js` and `events/userUpdate.js` plus in-place Birthday Board refresh helpers (`refreshBirthdayBoardForDisplayNameChange`, `refreshBirthdayBoardsForUserDisplayNameChange`) so nickname and global username/display-name changes automatically update active Birthday Boards.
+
+### Changed
+
+- Updated the project version to `3.16.1`.
+- Moved `Create a Card` off `Upcoming birthday:` reminder posts onto the Birthday Board so all birthday-card actions live in one place.
+
+### Fixed
+
+- Replaced raw non-pinging `<@userId>` mentions with escaped server display names on the Birthday Board, `Upcoming birthday:` reminders, `/birthday list`, and un-pinged multi-server birthday announcements so Discord mobile no longer renders raw numeric user IDs or `@unknown-user`.
+
 ## v3.16.0 - 2026-12-27
 
 ### Added

@@ -4,6 +4,7 @@ const {
 	ButtonBuilder,
 	ButtonStyle,
 	EmbedBuilder,
+	escapeMarkdown,
 } = require(`discord.js`);
 const { URL } = require(`node:url`);
 const { DateTime } = require(`luxon`);
@@ -214,16 +215,27 @@ function formatBirthday(month, day) {
 	return `${getMonthName(month)} ${day}`;
 }
 
-function formatMemberList(userIds) {
+function formatMemberList(userIds, displayNamesByUserId = null, pingUserIds = null) {
+	const formatOne = userId => {
+		const shouldPing = !pingUserIds || pingUserIds.has(userId);
+		if (!shouldPing && displayNamesByUserId?.has(userId)) {
+			return escapeMarkdown(displayNamesByUserId.get(userId));
+		}
+		if (displayNamesByUserId?.has(userId) && !pingUserIds) {
+			return escapeMarkdown(displayNamesByUserId.get(userId));
+		}
+		return `<@${userId}>`;
+	};
+
 	if (userIds.length === 1) {
-		return `<@${userIds[0]}>`;
+		return formatOne(userIds[0]);
 	}
 
 	if (userIds.length === 2) {
-		return `<@${userIds[0]}> and <@${userIds[1]}>`;
+		return `${formatOne(userIds[0])} and ${formatOne(userIds[1])}`;
 	}
 
-	return `${userIds.slice(0, -1).map(userId => `<@${userId}>`).join(`, `)}, and <@${userIds[userIds.length - 1]}>`;
+	return `${userIds.slice(0, -1).map(formatOne).join(`, `)}, and ${formatOne(userIds[userIds.length - 1])}`;
 }
 
 function getAdjustedBirthdayDate(now, month, day) {
@@ -306,13 +318,19 @@ async function fetchBirthdaysForDate(guildId, target) {
 	return rows;
 }
 
-function buildUpcomingReminderContent(config, entries) {
+function buildUpcomingReminderContent(config, entries, displayNamesByUserId = null) {
 	const roleMention = config.weekRoleId ? `<@&${config.weekRoleId}> ` : ``;
+	const namesByUserId = displayNamesByUserId ? new Map(displayNamesByUserId) : new Map();
+	for (const entry of entries) {
+		if (entry.displayName && !namesByUserId.has(entry.userId)) {
+			namesByUserId.set(entry.userId, entry.displayName);
+		}
+	}
 	const groups = groupBirthdaysByDay(entries);
 	const lines = groups.map(group => {
 		const daysAway = entries.find(entry => entry.month === group.month && entry.day === group.day).daysAway;
 
-		return `${formatBirthday(group.month, group.day)} (${formatDaysAway(daysAway)}): ${formatMemberList(group.userIds)}`;
+		return `${formatBirthday(group.month, group.day)} (${formatDaysAway(daysAway)}): ${formatMemberList(group.userIds, namesByUserId)}`;
 	});
 
 	return clampDiscordContent(`${roleMention}Upcoming birthday${groups.length === 1 ? `` : `s`}:\n${lines.join(`\n`)}`);
@@ -416,27 +434,39 @@ function formatBoardEntry(entry) {
 		`Today` :
 		`${entry.date.toFormat(`MMM d`)} (${formatDaysAway(entry.daysAway)})`;
 	const cardStatus = entry.daysAway > 0 ? ` ${entry.card ? `(has card)` : `(no card set)`}` : ``;
+	// Non-pinging embeds are not populated in Discord's message.mentions payload,
+	// so raw <@id> mentions often show as snowflakes on Discord mobile.
+	const displayLabel = entry.displayName ?
+		escapeMarkdown(entry.displayName) :
+		entry.mention;
 
-	return `**${dateLabel}** - ${entry.mention}${cardStatus}`;
+	return `**${dateLabel}** - ${displayLabel}${cardStatus}`;
 }
 
 function buildBirthdayBoardEmbed(guild, now, entries) {
 	const todayEntries = entries.filter(entry => entry.daysAway === 0);
 	const upcomingEntries = entries.filter(entry => entry.daysAway > 0);
 	const hasUpcomingCard = upcomingEntries.some(entry => entry.card);
+	const hasUncardedUpcoming = upcomingEntries.some(entry => !entry.card);
 	const todayText = todayEntries.length ?
 		todayEntries.map(formatBoardEntry).join(`\n`) :
 		`No birthdays today.`;
 	const upcomingText = upcomingEntries.length ?
 		upcomingEntries.map(formatBoardEntry).join(`\n`) :
 		`No upcoming birthdays.`;
+	let description = `Use the buttons below to add or update your birthday.`;
+	if (hasUpcomingCard && hasUncardedUpcoming) {
+		description = `Use the buttons below to update your birthday, sign a card, or create and attach a card for an upcoming birthday.`;
+	} else if (hasUpcomingCard) {
+		description = `Use the buttons below to update your birthday or sign an upcoming card.`;
+	} else if (hasUncardedUpcoming) {
+		description = `Use the buttons below to update your birthday or create and attach a card for an upcoming birthday.`;
+	}
 
 	return new EmbedBuilder()
 		.setColor(BIRTHDAY_BOARD_COLOR)
 		.setTitle(`Birthday Board`)
-		.setDescription(hasUpcomingCard ?
-			`Use the buttons below to add your birthday or sign an upcoming card.` :
-			`Use the buttons below to add your birthday.`)
+		.setDescription(description)
 		.addFields(
 			{ name: `Today`, value: truncateFieldValue(todayText) },
 			{ name: `Next Two Weeks`, value: truncateFieldValue(upcomingText) },
@@ -447,18 +477,34 @@ function buildBirthdayBoardEmbed(guild, now, entries) {
 }
 
 function buildBirthdayPanelComponents(config, entries = []) {
+	const upcomingEntries = entries.filter(entry => entry.daysAway > 0);
+	const hasUpcomingCard = upcomingEntries.some(entry => entry.card);
+	const hasUncardedUpcoming = upcomingEntries.some(entry => !entry.card);
 	const buttons = [
 		new ButtonBuilder()
 			.setCustomId(`birthday:panel:set`)
-			.setLabel(`Set / Update Birthday`)
+			.setLabel(`Set / Update Your Birthday`)
 			.setStyle(ButtonStyle.Primary),
 	];
 
-	if (entries.some(entry => entry.daysAway > 0 && entry.card)) {
+	if (hasUpcomingCard) {
 		buttons.push(
 			new ButtonBuilder()
 				.setCustomId(`birthday:panel:sign`)
 				.setLabel(`Sign Upcoming Card`)
+				.setStyle(ButtonStyle.Secondary),
+		);
+	}
+
+	if (hasUncardedUpcoming) {
+		buttons.push(
+			new ButtonBuilder()
+				.setLabel(`Create a Card`)
+				.setStyle(ButtonStyle.Link)
+				.setURL(RECOCARDS_CREATE_URL),
+			new ButtonBuilder()
+				.setCustomId(`birthday:panel:setCard`)
+				.setLabel(`Set Upcoming Card`)
 				.setStyle(ButtonStyle.Secondary),
 		);
 	}
@@ -504,21 +550,28 @@ async function fetchBirthdayCardsForUsers(year, userIds) {
 	return new Map(cards.map(card => [card.userId, card]));
 }
 
-function buildDayContent(config, birthdays, cardsByUserId = new Map()) {
+function buildDayContent(config, birthdays, cardsByUserId = new Map(), { displayNamesByUserId = null, notifyingUserIds = null } = {}) {
 	const roleMention = config.dayRoleId ? `<@&${config.dayRoleId}> ` : ``;
 	const userIds = birthdays.map(birthday => birthday.userId);
+	const pingSet = notifyingUserIds ? new Set(notifyingUserIds) : null;
+	const labelForUser = userId => {
+		if (pingSet && !pingSet.has(userId) && displayNamesByUserId?.has(userId)) {
+			return escapeMarkdown(displayNamesByUserId.get(userId));
+		}
+		return `<@${userId}>`;
+	};
 	const deliveryLines = birthdays
 		.map(birthday => {
 			const card = cardsByUserId.get(birthday.userId);
 
 			const deliveryUrl = card?.deliveryUrl || (card?.url && deriveBirthdayDeliveryUrl(card.url));
 
-			return deliveryUrl ? `<@${birthday.userId}>: ${deliveryUrl}` : null;
+			return deliveryUrl ? `${labelForUser(birthday.userId)}: ${deliveryUrl}` : null;
 		})
 		.filter(Boolean);
 	const deliveryText = deliveryLines.length ? `\n\nBirthday card${deliveryLines.length === 1 ? `` : `s`}:\n${deliveryLines.join(`\n`)}` : ``;
 
-	return clampDiscordContent(`${roleMention}Happy birthday to ${formatMemberList(userIds)}!${deliveryText}`);
+	return clampDiscordContent(`${roleMention}Happy birthday to ${formatMemberList(userIds, displayNamesByUserId, pingSet)}!${deliveryText}`);
 }
 
 function getBirthdayNotificationUserIds(birthdays, cardsByUserId, guildId) {
@@ -626,6 +679,7 @@ module.exports = {
 	deriveBirthdayDeliveryUrl,
 	fetchBirthdayCardsForUsers,
 	fetchBirthdaysForDate,
+	fetchMemberDisplay,
 	formatBirthday,
 	formatBoardEntry,
 	formatDaysAway,

@@ -121,6 +121,9 @@ function validatePureHelpers() {
 	);
 	assert(birthdayAutocompletes(`jan`).some(choice => choice.value === `January`), `Birthday autocomplete did not find January.`);
 	assert(UPCOMING_BIRTHDAY_DAYS === 14, `Birthday board upcoming window should stay at two weeks.`);
+	const birthdayPanelNoUpcoming = buildBirthdayPanelComponents({ dayRoleId: null }, [
+		{ daysAway: 0, card: {} },
+	]).toJSON();
 	const birthdayPanelWithoutCard = buildBirthdayPanelComponents({ dayRoleId: null }, [
 		{ daysAway: 3, card: null },
 		{ daysAway: 0, card: {} },
@@ -128,23 +131,37 @@ function validatePureHelpers() {
 	const birthdayPanelWithCard = buildBirthdayPanelComponents({ dayRoleId: `456` }, [
 		{ daysAway: 3, card: {} },
 	]).toJSON();
+	const birthdayPanelMixed = buildBirthdayPanelComponents({ dayRoleId: `456` }, [
+		{ daysAway: 3, card: {} },
+		{ daysAway: 5, card: null },
+	]).toJSON();
 
 	assert(
-		birthdayPanelWithoutCard.components.length === 1 &&
-		birthdayPanelWithoutCard.components[0].custom_id === `birthday:panel:set`,
-		`Birthday board showed the signing button without an upcoming card.`,
+		birthdayPanelNoUpcoming.components.length === 1 &&
+		birthdayPanelNoUpcoming.components[0].custom_id === `birthday:panel:set` &&
+		birthdayPanelNoUpcoming.components[0].label === `Set / Update Your Birthday`,
+		`Birthday board without upcoming birthdays should show only Set / Update Your Birthday.`,
 	);
 	assert(
-		birthdayPanelWithCard.components.some(component =>
-			component.custom_id === `birthday:panel:sign` && component.label === `Sign Upcoming Card`,
-		),
-		`Birthday board did not show the signing button for an upcoming card.`,
+		birthdayPanelWithoutCard.components.map(component => component.label).join(`|`) ===
+		`Set / Update Your Birthday|Create a Card|Set Upcoming Card`,
+		`Birthday board with an uncarded upcoming birthday did not show Create a Card and Set Upcoming Card.`,
 	);
 	assert(
-		birthdayPanelWithCard.components.some(component =>
-			component.custom_id === `birthday:panel:toggleDayRole` && component.label === `Toggle Birthday Pings`,
-		),
-		`Birthday board did not show the configured Day of Birthday Role toggle.`,
+		birthdayPanelWithoutCard.components[1].url === `https://recocards.com/create-card/HAPPY_BIRTHDAY` &&
+		birthdayPanelWithoutCard.components[2].custom_id === `birthday:panel:setCard`,
+		`Birthday board Create a Card / Set Upcoming Card button wiring is invalid.`,
+	);
+	assert(
+		birthdayPanelWithCard.components.map(component => component.label).join(`|`) ===
+		`Set / Update Your Birthday|Sign Upcoming Card|Toggle Birthday Pings`,
+		`Birthday board with only carded upcoming birthdays should hide Create a Card and Set Upcoming Card.`,
+	);
+	assert(
+		birthdayPanelMixed.components.length === 5 &&
+		birthdayPanelMixed.components.map(component => component.label).join(`|`) ===
+		`Set / Update Your Birthday|Sign Upcoming Card|Create a Card|Set Upcoming Card|Toggle Birthday Pings`,
+		`Birthday board with mixed upcoming birthdays did not preserve the 5-button order.`,
 	);
 	assert(IMMEDIATE_BIRTHDAY_REMINDER_DAYS === 2, `Urgent birthday reminder window should stay at two days.`);
 	const birthdayReminderNow = DateTime.fromISO(`2026-09-01T12:00:00`, { zone: `UTC` });
@@ -263,19 +280,20 @@ function validatePureHelpers() {
 		card: { boardUrl: `https://recocards.com/board/smoke` },
 		date: { toFormat: () => `Aug 25` },
 		daysAway: 4,
+		displayName: `Learning_to_adult`,
 		mention: `<@123>`,
 	};
 
 	assert(
-		formatBoardEntry(birthdayBoardEntry) === `**Aug 25 (in 4 days)** - <@123> (has card)`,
-		`Birthday board entry did not show its saved-card status.`,
+		formatBoardEntry(birthdayBoardEntry) === `**Aug 25 (in 4 days)** - Learning\\_to\\_adult (has card)`,
+		`Birthday board entry did not render escaped displayName with its saved-card status.`,
 	);
 	assert(
-		formatBoardEntry({ ...birthdayBoardEntry, card: null }) === `**Aug 25 (in 4 days)** - <@123> (no card set)`,
-		`Birthday board entry did not show its missing-card status.`,
+		formatBoardEntry({ ...birthdayBoardEntry, card: null }) === `**Aug 25 (in 4 days)** - Learning\\_to\\_adult (no card set)`,
+		`Birthday board entry did not render escaped displayName with its missing-card status.`,
 	);
 	assert(
-		formatBoardEntry({ ...birthdayBoardEntry, daysAway: 0 }) === `**Today** - <@123>`,
+		formatBoardEntry({ ...birthdayBoardEntry, daysAway: 0 }) === `**Today** - Learning\\_to\\_adult`,
 		`Today's birthday board entry unexpectedly showed a card status.`,
 	);
 	assert(

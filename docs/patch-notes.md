@@ -4,6 +4,14 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
+# v3.16.1 - 2026-12-29
+
+### Birthdays
+
+- The Birthday Board, upcoming birthday reminders, and `/birthday list` now display members' server names instead of non-pinging mentions, fixing raw `<@userId>` IDs and `@unknown-user` on Discord mobile. Active Birthday Boards also update automatically in place when a listed member changes their server nickname or Discord username/display name.
+- Moved the **Create a Card** button off upcoming birthday reminder pings onto the Birthday Board and added a **Set Upcoming Card** button (Manage Server) so creating and attaching birthday cards both happen directly from the board whenever an upcoming birthday doesn't have a card yet.
+- Renamed **Set / Update Birthday** on the Birthday Board to **Set / Update Your Birthday**.
+
 # v3.16.0 - 2026-12-27
 
 ### Stream Notifications

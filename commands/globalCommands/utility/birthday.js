@@ -18,6 +18,7 @@ const {
 	StringSelectMenuOptionBuilder,
 	TextInputBuilder,
 	TextInputStyle,
+	escapeMarkdown,
 } = require(`discord.js`);
 const { DateTime } = require(`luxon`);
 const {
@@ -230,12 +231,12 @@ async function buildBirthdayListLines(interaction, birthdays) {
 	}
 
 	return [...birthdaysByDay.entries()].map(([day, users]) => {
-		const mentions = users
+		const names = users
 			.sort((left, right) => left.label.localeCompare(right.label))
-			.map(user => user.mention)
+			.map(user => escapeMarkdown(user.label))
 			.join(`, `);
 
-		return `${day}: ${mentions}`;
+		return `${day}: ${names}`;
 	});
 }
 
@@ -298,6 +299,7 @@ async function listBirthdays(interaction) {
 	const lines = await buildBirthdayListLines(interaction, birthdays);
 
 	await interaction.editReply({
+		allowedMentions: { parse: [] },
 		content: formatBoundedListReply(`Birthdays in ${getMonthName(month)}`, lines),
 	});
 }
@@ -502,6 +504,133 @@ function buildBirthdaySetModal() {
 					.setRequired(true),
 			),
 		);
+}
+
+function buildBirthdayCardModal(entry) {
+	return new ModalBuilder()
+		.setCustomId(`birthday:panel:setCardModal:${entry.userId}`)
+		.setTitle(`Set Card: ${entry.displayName}`.slice(0, 45))
+		.addComponents(
+			new ActionRowBuilder().addComponents(
+				new TextInputBuilder()
+					.setCustomId(`url`)
+					.setLabel(`RecoCards board link`)
+					.setPlaceholder(`https://recocards.com/board/...`)
+					.setStyle(TextInputStyle.Short)
+					.setMinLength(10)
+					.setMaxLength(300)
+					.setRequired(true),
+			),
+		);
+}
+
+function buildBirthdaySetCardSelect(entries) {
+	return new ActionRowBuilder().addComponents(
+		new StringSelectMenuBuilder()
+			.setCustomId(`birthday:panel:setCardSelect`)
+			.setPlaceholder(`Choose an upcoming birthday to attach a card`)
+			.addOptions(entries.slice(0, 25).map(entry =>
+				new StringSelectMenuOptionBuilder()
+					.setLabel(entry.displayName.slice(0, 100))
+					.setDescription(`${formatBirthday(entry.month, entry.day)} - ${formatDaysAway(entry.daysAway)}`.slice(0, 100))
+					.setValue(entry.userId),
+			)),
+	);
+}
+
+async function getUncardedUpcomingEntries(interaction, config) {
+	const entries = await getUpcomingBirthdayEntries(interaction.guild, config, {
+		days: UPCOMING_BIRTHDAY_DAYS,
+	});
+
+	return entries.filter(entry =>
+		entry.daysAway > 0 &&
+		!entry.card &&
+		entry.userId !== interaction.user.id,
+	);
+}
+
+async function handlePanelSetCard(interaction) {
+	if (!await requireBirthdayManager(interaction)) {
+		return;
+	}
+
+	const config = await getBirthdayConfigOrDefault(interaction.guild.id);
+	const allUpcoming = await getUpcomingBirthdayEntries(interaction.guild, config, {
+		days: UPCOMING_BIRTHDAY_DAYS,
+	});
+	const uncardedEntries = allUpcoming.filter(entry =>
+		entry.daysAway > 0 &&
+		!entry.card &&
+		entry.userId !== interaction.user.id,
+	);
+	const onlyOwnUncarded = !uncardedEntries.length && allUpcoming.some(entry =>
+		entry.daysAway > 0 &&
+		!entry.card &&
+		entry.userId === interaction.user.id,
+	);
+
+	if (!uncardedEntries.length) {
+		await interaction.reply({
+			content: onlyOwnUncarded ?
+				`No other upcoming birthdays need a card right now.` :
+				`All upcoming birthdays already have a card attached.`,
+			flags: MessageFlags.Ephemeral,
+		});
+		return;
+	}
+
+	await interaction.reply({
+		content: `Choose whose upcoming birthday card to attach.`,
+		components: [buildBirthdaySetCardSelect(uncardedEntries)],
+		flags: MessageFlags.Ephemeral,
+	});
+}
+
+async function handleBirthdaySetCardSelect(interaction) {
+	if (!await requireBirthdayManager(interaction)) {
+		return;
+	}
+
+	const config = await getBirthdayConfigOrDefault(interaction.guild.id);
+	const uncardedEntries = await getUncardedUpcomingEntries(interaction, config);
+	const entry = uncardedEntries.find(candidate => candidate.userId === interaction.values[0]);
+
+	if (!entry) {
+		await interaction.update({
+			components: [],
+			content: `That upcoming birthday is no longer awaiting a card.`,
+		});
+		return;
+	}
+
+	await interaction.showModal(buildBirthdayCardModal(entry));
+}
+
+async function handleBirthdaySetCardModalSubmit(interaction, targetUserId) {
+	if (!await requireBirthdayManager(interaction)) {
+		return;
+	}
+	if (!targetUserId || targetUserId === interaction.user.id) {
+		await interaction.reply({
+			content: `You cannot attach a card for your own upcoming birthday from the board.`,
+			flags: MessageFlags.Ephemeral,
+		});
+		return;
+	}
+
+	const member = interaction.guild.members.cache.get(targetUserId) ||
+		await interaction.guild.members.fetch(targetUserId).catch(() => null);
+	const targetUser = member?.user || await interaction.client.users.fetch(targetUserId).catch(() => null);
+	if (!targetUser) {
+		await interaction.reply({
+			content: `Could not find that server member.`,
+			flags: MessageFlags.Ephemeral,
+		});
+		return;
+	}
+
+	await saveBirthdayCard(interaction, targetUser, interaction.fields.getTextInputValue(`url`));
 }
 
 function buildBirthdayCardSelect(entries) {
@@ -1137,6 +1266,10 @@ async function handleBirthdayPanelComponent(interaction, action) {
 		await handlePanelSignCards(interaction);
 	} else if (action === `cardSelect`) {
 		await handleBirthdayCardSelect(interaction);
+	} else if (action === `setCard`) {
+		await handlePanelSetCard(interaction);
+	} else if (action === `setCardSelect`) {
+		await handleBirthdaySetCardSelect(interaction);
 	} else if (action === `toggleDayRole`) {
 		await toggleBirthdayDayRole(interaction);
 	} else if (action === `view` || action === `remove`) {
@@ -1355,20 +1488,25 @@ module.exports = {
 	},
 
 	async handleModalSubmit(interaction) {
-		const [, scope, action] = interaction.customId.split(`:`);
+		const [, scope, action, targetUserId] = interaction.customId.split(`:`);
 
-		if (scope !== `panel` || action !== `setModal`) {
+		if (scope !== `panel`) {
 			return;
 		}
 
 		try {
-			await handleBirthdayPanelModalSubmit(interaction);
+			if (action === `setModal`) {
+				await handleBirthdayPanelModalSubmit(interaction);
+			} else if (action === `setCardModal`) {
+				await handleBirthdaySetCardModalSubmit(interaction, targetUserId);
+			}
 		} catch (err) {
 			logError(`Failed to handle birthday modal:`, err);
+			const errorText = action === `setCardModal` ? `Failed to save birthday card.` : `Failed to save birthday.`;
 			if (interaction.replied || interaction.deferred) {
-				await interaction.followUp({ content: `Failed to save birthday.`, flags: MessageFlags.Ephemeral });
+				await interaction.followUp({ content: errorText, flags: MessageFlags.Ephemeral });
 			} else {
-				await interaction.reply({ content: `Failed to save birthday.`, flags: MessageFlags.Ephemeral });
+				await interaction.reply({ content: errorText, flags: MessageFlags.Ephemeral });
 			}
 		}
 	},
