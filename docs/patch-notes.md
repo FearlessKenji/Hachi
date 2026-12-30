@@ -4,6 +4,12 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
+# v3.16.3 - 2026-12-30
+
+### Stream Notifications
+
+- Fixed Kick live stream preview images failing to load on stream announcements.
+
 # v3.16.2 - 2026-12-30
 
 ### Fixes

@@ -2,11 +2,16 @@
 
 Notable changes to Hachi are documented here.
 
-## Unreleased
+## v3.16.3 - 2026-12-30
 
 ### Changed
 
+- Updated the project version to `3.16.3`.
 - Enabled automatic lossless safe database migrations during startup (`database/dbInit.js`, `database/dbAudit.js`) with a `PRAGMA wal_checkpoint(TRUNCATE)` flush before creating pre-migration backups, while continuing to block destructive (`force-required`) or error-state migrations for manual review.
+
+### Fixed
+
+- Removed `?cacheBypass=` from Kick live stream thumbnail URLs in `modules/getKick.js` because Kick's `web.kick.com/api/v1/channels/<id>/thumbnail.jpeg` endpoint rejects unknown query parameters with HTTP 400 (`Invalid request parameters`).
 
 ## v3.16.2 - 2026-12-30
 

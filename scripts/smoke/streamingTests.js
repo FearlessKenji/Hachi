@@ -1784,8 +1784,10 @@ async function validateKickSharedProfilesAcrossGuilds() {
 			[`guild-two`, { name: `Guild Two` }],
 		]) } });
 		assert(profileBatches.length === 1 && profileBatches[0].join(`,`) === `42` &&
-			announcements.length === 2 && announcements.every(item => item.content.includes(`Current Kick`)),
-		`Kick fetched duplicate profiles or failed to announce the shared broadcaster in both guilds.`);
+			announcements.length === 2 && announcements.every(item =>
+			item.content.includes(`Current Kick`) &&
+			item.embed.toJSON().image?.url === `https://example.com/stream.jpg`),
+		`Kick fetched duplicate profiles, altered the live thumbnail URL, or failed to announce the shared broadcaster in both guilds.`);
 		kickUser.getUsersByIds = async () => new Map();
 		await getKick({ guilds: { cache: new Map() } });
 		assert(announcements.length === 4 && announcements.slice(2).every(item =>
