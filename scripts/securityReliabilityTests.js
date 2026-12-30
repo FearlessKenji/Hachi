@@ -837,6 +837,66 @@ async function runSecurityReliabilityTests(test) {
 			fs.rmSync(tempDbDir, { force: true, recursive: true });
 		}
 	});
+
+	await test(`startup audit automatically applies lossless safe migrations with backup and skips destructive ones`, async () => {
+		const Sequelize = require(`sequelize`);
+		const { auditDatabaseStartup } = require(`../database/dbAudit.js`);
+		const dialectModule = require(`../database/sqlcipherSqlite3.js`);
+		const tempDbDir = fs.mkdtempSync(path.join(os.tmpdir(), `hachi-auto-migrate-`));
+		const dbPath = path.join(tempDbDir, `startup.sqlite`);
+		const db = new Sequelize(`database`, ``, ``, {
+			dialect: `sqlite`,
+			dialectModule,
+			logging: false,
+			storage: dbPath,
+		});
+		try {
+			// Seed a legacy database with a servers row and an older channels table missing twitchUsername/kickUsername.
+			await db.query(`CREATE TABLE "servers" ("guildId" VARCHAR(255) PRIMARY KEY)`);
+			await db.query(`INSERT INTO "servers" ("guildId") VALUES ('guild-1')`);
+			await db.query(
+				`CREATE TABLE "channels" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, ` +
+				`"channelName" VARCHAR(255) NOT NULL, "isSelf" TINYINT(1) NOT NULL DEFAULT 0, ` +
+				`"twitchNotif" TINYINT(1) NOT NULL DEFAULT 1, "kickNotif" TINYINT(1) NOT NULL DEFAULT 0, ` +
+				`"guildId" VARCHAR(255) NOT NULL)`,
+			);
+			await db.query(`INSERT INTO "channels" ("channelName", "guildId") VALUES ('streamer_one', 'guild-1')`);
+			await db.close();
+
+			const result = await auditDatabaseStartup({ autoMigrateSafe: true, dbPath });
+			assert(result.ok && result.status === `ok` && result.backupPath && fs.existsSync(result.backupPath),
+				`auditDatabaseStartup({ autoMigrateSafe: true }) did not apply safe migrations with a backup.`);
+
+			// Verify existing row survived and new nullable columns were added.
+			const verifyDb = new Sequelize(`database`, ``, ``, {
+				dialect: `sqlite`,
+				dialectModule,
+				logging: false,
+				storage: dbPath,
+			});
+			try {
+				const [rows] = await verifyDb.query(`SELECT channelName, twitchUsername, kickUsername FROM "channels"`);
+				assert(rows.length === 1 && rows[0].channelName === `streamer_one` &&
+					rows[0].twitchUsername === null && rows[0].kickUsername === null,
+				`Automatic safe startup migration lost channel data or missed new columns.`);
+
+				// Simulate legacy duplicate open Modmail tickets from before the partial
+				// unique index existed; automatic startup migration must refuse to touch them.
+				await verifyDb.query(`DROP INDEX IF EXISTS "modmailTicketsOneOpenPerUser"`);
+				await verifyDb.query(`INSERT INTO "modmailTickets" ("guildId", "ticketNumber", "openerId", "status", "openedAt") VALUES ('guild-1', 1, 'user-1', 'open', '2026-01-01T00:00:00Z')`);
+				await verifyDb.query(`INSERT INTO "modmailTickets" ("guildId", "ticketNumber", "openerId", "status", "openedAt") VALUES ('guild-1', 2, 'user-1', 'open', '2026-01-02T00:00:00Z')`);
+			} finally {
+				await verifyDb.close().catch(() => null);
+			}
+
+			const blockedResult = await auditDatabaseStartup({ autoMigrateSafe: true, dbPath });
+			assert(blockedResult.status === `error` && !blockedResult.backupPath,
+				`auditDatabaseStartup({ autoMigrateSafe: true }) should not auto-migrate when errorIssues exist.`);
+		} finally {
+			await db.close().catch(() => null);
+			fs.rmSync(tempDbDir, { force: true, recursive: true });
+		}
+	});
 }
 
 module.exports = { runSecurityReliabilityTests };
