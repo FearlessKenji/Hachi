@@ -5,7 +5,6 @@
 // its Discord edit, letting later streams use new messages while older replays
 // keep retrying until found or timed out.
 const { Channels, KickLiveSessions, PendingStreamVods } = require(`../database/dbObjects.js`);
-const { URL } = require(`node:url`);
 const kickUser = require(`./kickUser.js`);
 const kickStreams = require(`./kickStreams.js`);
 const kickVods = require(`./kickVods.js`);
@@ -78,19 +77,6 @@ function findKickVodUrl(target) {
 		return findMessageVodUrl(target, provider);
 	}
 	return findMessageVodUrl({ embeds: target ? [target] : [] }, provider);
-}
-
-function cacheBustedThumbnail(thumbnail) {
-	if (!thumbnail) {
-		return null;
-	}
-	try {
-		const url = new URL(thumbnail);
-		url.searchParams.set(`cacheBypass`, String(Date.now()));
-		return url.toString();
-	} catch {
-		return null;
-	}
 }
 
 function isEndedKickMessage(message) {
@@ -495,8 +481,9 @@ async function getKick(
 			const streamTitle = typeof streamInfo.stream_title === `string` && streamInfo.stream_title.trim() ?
 				streamInfo.stream_title :
 				`Live now`;
-			const streamThumbnail = streamInfo.stream?.thumbnail;
-			const imageUrl = cacheBustedThumbnail(streamThumbnail);
+			// Kick's thumbnail endpoint (web.kick.com/api/v1/channels/<id>/thumbnail.jpeg)
+			// strictly rejects unknown query params like cacheBypass with HTTP 400.
+			const imageUrl = streamInfo.stream?.thumbnail || null;
 			const allowedRoleId = notificationRoleId(chan, server, `selfKickRoleId`);
 			const roleText = roleMention(chan, server, `selfKickRoleId`);
 			const content = `${roleText}${displayName} just went live on Kick streaming ${categoryName}!`;
