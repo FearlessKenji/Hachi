@@ -11,7 +11,9 @@ class PendingSessionStore {
 	constructor({ ttlMs = DEFAULT_TTL_MS, maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
 		this.ttlMs = Math.max(1_000, Number(ttlMs) || DEFAULT_TTL_MS);
 		this.maxEntries = Math.max(10, Number(maxEntries) || DEFAULT_MAX_ENTRIES);
-		this.entries = new Map();
+		// Use a non-colliding internal field name so standard Map-like methods
+		// such as entries(), keys(), and values() work cleanly on callers.
+		this.records = new Map();
 		this.sweepTimer = null;
 	}
 
@@ -22,7 +24,7 @@ class PendingSessionStore {
 
 		this.sweepTimer = setInterval(() => {
 			this.prune();
-			if (!this.entries.size) {
+			if (!this.records.size) {
 				clearInterval(this.sweepTimer);
 				this.sweepTimer = null;
 			}
@@ -31,9 +33,9 @@ class PendingSessionStore {
 	}
 
 	prune(now = Date.now()) {
-		for (const [key, record] of this.entries) {
+		for (const [key, record] of this.records) {
 			if (now >= record.expiresAt) {
-				this.entries.delete(key);
+				this.records.delete(key);
 			}
 		}
 	}
@@ -43,20 +45,20 @@ class PendingSessionStore {
 		this.prune(now);
 
 		// Refresh insertion order for existing keys so oldest entries evict first.
-		if (this.entries.has(key)) {
-			this.entries.delete(key);
+		if (this.records.has(key)) {
+			this.records.delete(key);
 		}
 
-		while (this.entries.size >= this.maxEntries) {
-			const oldestKey = this.entries.keys().next().value;
+		while (this.records.size >= this.maxEntries) {
+			const oldestKey = this.records.keys().next().value;
 			if (oldestKey === undefined) {
 				break;
 			}
-			this.entries.delete(oldestKey);
+			this.records.delete(oldestKey);
 		}
 
 		const effectiveTtl = Math.max(1_000, Number(ttlMs) || this.ttlMs);
-		this.entries.set(key, {
+		this.records.set(key, {
 			expiresAt: now + effectiveTtl,
 			value,
 		});
@@ -65,13 +67,13 @@ class PendingSessionStore {
 	}
 
 	get(key) {
-		const record = this.entries.get(key);
+		const record = this.records.get(key);
 		if (!record) {
 			return undefined;
 		}
 
 		if (Date.now() >= record.expiresAt) {
-			this.entries.delete(key);
+			this.records.delete(key);
 			return undefined;
 		}
 
@@ -83,31 +85,40 @@ class PendingSessionStore {
 	}
 
 	delete(key) {
-		return this.entries.delete(key);
+		return this.records.delete(key);
 	}
 
 	clear() {
-		this.entries.clear();
+		this.records.clear();
 		if (this.sweepTimer) {
 			clearInterval(this.sweepTimer);
 			this.sweepTimer = null;
 		}
 	}
 
+	keys() {
+		this.prune();
+		return Array.from(this.records.keys())[Symbol.iterator]();
+	}
+
 	values() {
 		this.prune();
-		return Array.from(this.entries.values(), record => record.value);
+		return Array.from(this.records.values(), record => record.value);
+	}
+
+	entries() {
+		this.prune();
+		const pairs = Array.from(this.records.entries(), ([key, record]) => [key, record.value]);
+		return pairs[Symbol.iterator]();
 	}
 
 	[Symbol.iterator]() {
-		this.prune();
-		const pairs = Array.from(this.entries.entries(), ([key, record]) => [key, record.value]);
-		return pairs[Symbol.iterator]();
+		return this.entries();
 	}
 
 	get size() {
 		this.prune();
-		return this.entries.size;
+		return this.records.size;
 	}
 }
 
