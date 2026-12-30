@@ -2,6 +2,18 @@
 
 Notable changes to Hachi are documented here.
 
+## v3.16.2 - 2026-12-30
+
+### Changed
+
+- Updated the project version to `3.16.2`.
+- Updated the `minimatch` override to `11.0.31` to resolve advisory `GHSA-p9q2-3w37-w9wr`.
+
+### Fixed
+
+- Added `ensureChannelPlatformUsernameColumns()` to `database/dbInit.js` so existing databases automatically add the nullable `twitchUsername` and `kickUsername` columns on `channels` at startup instead of failing Twitch/Kick stream polls with `no such column: twitchUsername`.
+- Renamed `PendingSessionStore`'s internal `Map` field from `entries` to `records` and exposed Map-compatible `entries()` and `keys()` methods in `utils/pendingSessions.js`, fixing `TypeError: pendingPanels.entries is not a function` when handling reaction-role add/remove events.
+
 ## v3.16.1 - 2026-12-29
 
 ### Added

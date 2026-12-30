@@ -789,6 +789,54 @@ async function runSecurityReliabilityTests(test) {
 			BirthdayUsers.findOne = originals.userFindOne;
 		}
 	});
+
+	await test(`startup migration adds missing channel username columns and PendingSessionStore exposes entries()`, async () => {
+		const Sequelize = require(`sequelize`);
+		const { ensureChannelPlatformUsernameColumns } = require(`../database/dbInit.js`);
+		const store = createPendingSessionStore({ maxEntries: 10, ttlMs: 60_000 });
+		store.set(`setup-1`, { setupMessageId: `msg-1` });
+		const entries = [...store.entries()];
+		assert(entries.length === 1 && entries[0][0] === `setup-1` && entries[0][1].setupMessageId === `msg-1`,
+			`PendingSessionStore.entries() should return an iterable of [key, value] pairs.`);
+		assert([...store.keys()].join(`,`) === `setup-1`, `PendingSessionStore.keys() should return active keys.`);
+		store.clear();
+
+		// Ensure reaction-role setup reaction scanning never throws on PendingSessionStore.
+		const reactionCommandPath = require.resolve(`../commands/globalCommands/utility/reaction.js`);
+		delete require.cache[reactionCommandPath];
+		const reactionCommand = require(reactionCommandPath);
+		const handled = await reactionCommand.handleSetupReaction(
+			{ message: { guild: { id: `g1` }, id: `unrelated-msg` }, partial: false },
+			{ bot: false, id: `user-1` },
+			`add`,
+		);
+		assert(handled === false, `handleSetupReaction should safely return false for non-setup messages.`);
+
+		// Verify startup migration adds twitchUsername and kickUsername on a legacy channels table.
+		const dialectModule = require(`../database/sqlcipherSqlite3.js`);
+		const tempDbDir = fs.mkdtempSync(path.join(os.tmpdir(), `hachi-channel-cols-`));
+		const db = new Sequelize(`database`, ``, ``, {
+			dialect: `sqlite`,
+			dialectModule,
+			logging: false,
+			storage: path.join(tempDbDir, `legacy.sqlite`),
+		});
+		try {
+			await db.query(`CREATE TABLE "channels" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "channelName" VARCHAR(255) NOT NULL, "guildId" VARCHAR(255) NOT NULL)`);
+			await db.query(`INSERT INTO "channels" ("channelName", "guildId") VALUES ('legacy_streamer', 'guild-1')`);
+			await ensureChannelPlatformUsernameColumns(db);
+			const columns = await db.getQueryInterface().describeTable(`channels`);
+			assert(columns.twitchUsername && columns.kickUsername,
+				`ensureChannelPlatformUsernameColumns did not add twitchUsername and kickUsername.`);
+			const [rows] = await db.query(`SELECT channelName, twitchUsername, kickUsername FROM "channels"`);
+			assert(rows.length === 1 && rows[0].channelName === `legacy_streamer` &&
+				rows[0].twitchUsername === null && rows[0].kickUsername === null,
+			`ensureChannelPlatformUsernameColumns did not preserve existing channel rows.`);
+		} finally {
+			await db.close().catch(() => null);
+			fs.rmSync(tempDbDir, { force: true, recursive: true });
+		}
+	});
 }
 
 module.exports = { runSecurityReliabilityTests };

@@ -4,6 +4,13 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
+# v3.16.2 - 2026-12-30
+
+### Fixes
+
+- Fixed Twitch and Kick stream notifications failing after updating to v3.16.0 on existing servers until a manual database migration was run.
+- Fixed reaction-role add and remove events failing when members reacted to messages.
+
 # v3.16.1 - 2026-12-29
 
 ### Birthdays

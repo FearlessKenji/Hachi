@@ -74,6 +74,24 @@ async function ensureRaidAdminPolicyColumns(database = sequelize, existingTables
 	}
 }
 
+async function ensureChannelPlatformUsernameColumns(database = sequelize, existingTables = null) {
+	const queryInterface = database.getQueryInterface();
+	const tables = existingTables || await queryInterface.showAllTables();
+	if (!tables.includes(`channels`)) {
+		return;
+	}
+	const columns = await queryInterface.describeTable(`channels`);
+	for (const columnName of [`twitchUsername`, `kickUsername`]) {
+		if (!columns[columnName]) {
+			// Nullable platform username overrides preserve existing rows without rebuilding channels.
+			await queryInterface.addColumn(`channels`, columnName, {
+				allowNull: true,
+				type: DataTypes.STRING,
+			});
+		}
+	}
+}
+
 async function ensureOneOpenModmailTicketIndex(database = sequelize) {
 	// Existing installs may already have duplicate open tickets. Keep the bot
 	// running and report those rows for manual resolution instead of silently
@@ -106,6 +124,7 @@ async function dbInit() {
 	await ensureBirthdayMemberLeaveColumn(sequelize, existingTables);
 	await ensureBirthdayBoardRevisionColumns(sequelize, existingTables);
 	await ensureRaidAdminPolicyColumns(sequelize, existingTables);
+	await ensureChannelPlatformUsernameColumns(sequelize, existingTables);
 
 	// sequelize.sync creates missing tables for a brand-new database. Install the
 	// Modmail uniqueness guard after legacy duplicate review, then audit existing
@@ -125,6 +144,7 @@ module.exports = {
 	dbInit,
 	ensureBirthdayBoardRevisionColumns,
 	ensureBirthdayMemberLeaveColumn,
+	ensureChannelPlatformUsernameColumns,
 	ensureOneOpenModmailTicketIndex,
 	ensureRaidAdminPolicyColumns,
 };
