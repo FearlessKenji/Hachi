@@ -2,6 +2,12 @@
 
 Notable changes to Hachi are documented here.
 
+## Unreleased
+
+### Changed
+
+- Enabled automatic lossless safe database migrations during startup (`database/dbInit.js`, `database/dbAudit.js`) with a `PRAGMA wal_checkpoint(TRUNCATE)` flush before creating pre-migration backups, while continuing to block destructive (`force-required`) or error-state migrations for manual review.
+
 ## v3.16.2 - 2026-12-30
 
 ### Changed

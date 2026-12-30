@@ -120,6 +120,11 @@ async function dbInit() {
 	// Match database/dbObjects.js resolution relative to __dirname rather than cwd.
 	const dbPath = path.join(__dirname, `database.sqlite`);
 	const exists = fs.existsSync(dbPath);
+	if (exists) {
+		// Apply lossless safe migrations (with a WAL-checkpointed backup) BEFORE
+		// Sequelize opens a connection so Windows SQLite handles do not contend.
+		await auditDatabaseStartup({ autoMigrateSafe: true, dbPath });
+	}
 	const existingTables = await sequelize.getQueryInterface().showAllTables();
 	await ensureBirthdayMemberLeaveColumn(sequelize, existingTables);
 	await ensureBirthdayBoardRevisionColumns(sequelize, existingTables);
@@ -127,11 +132,13 @@ async function dbInit() {
 	await ensureChannelPlatformUsernameColumns(sequelize, existingTables);
 
 	// sequelize.sync creates missing tables for a brand-new database. Install the
-	// Modmail uniqueness guard after legacy duplicate review, then audit existing
-	// schema drift without silently rebuilding tables.
+	// Modmail uniqueness guard after legacy duplicate review, then audit fresh
+	// databases without silently running destructive migrations.
 	await sequelize.sync();
 	await ensureOneOpenModmailTicketIndex();
-	await auditDatabaseStartup({ dbPath });
+	if (!exists) {
+		await auditDatabaseStartup({ dbPath });
+	}
 
 	info(
 		exists ?

@@ -12,7 +12,7 @@ const {
 	get,
 	openToolDatabase,
 } = require(`./dbToolConnection.js`);
-const { error: logError, warn: logWarn } = require(`../utils/writeLog.js`);
+const { error: logError, info: logInfo, warn: logWarn } = require(`../utils/writeLog.js`);
 
 // dbAudit.js is the single database schema audit/migration entry point.
 // It can be run by a person from the console and by HachiGen through --json.
@@ -607,10 +607,28 @@ function migrationBackupName() {
 	return `migration-${backupTimestamp()}.sqlite`;
 }
 
+async function checkpointWalBeforeBackup(dbPath) {
+	let db;
+	try {
+		db = await openDatabase(dbPath);
+		// Flush any uncheckpointed WAL pages into the main database file so
+		// copyFile produces a self-contained backup snapshot.
+		await exec(db, `PRAGMA wal_checkpoint(TRUNCATE)`);
+	} catch (err) {
+		logWarn(`Could not checkpoint WAL before migration backup:`, err);
+	} finally {
+		if (db) {
+			await closeDatabase(db).catch(() => null);
+		}
+	}
+}
+
 async function backupDatabase(dbPath = DB_PATH) {
 	if (!fs.existsSync(dbPath)) {
 		return null;
 	}
+
+	await checkpointWalBeforeBackup(dbPath);
 
 	const backupDir = path.join(path.dirname(dbPath), `backups`, `migrations`);
 	fs.mkdirSync(backupDir, { recursive: true });
@@ -953,7 +971,8 @@ async function auditTable(db, tableSpec, report) {
 			continue;
 		}
 
-		const conflicts = expectedIndex.unique ?
+		const indexColumnsExist = expectedIndex.columns.every(col => currentColumnNames.includes(col));
+		const conflicts = expectedIndex.unique && indexColumnsExist ?
 			await uniqueConflictCount(db, tableSpec.name, expectedIndex.columns, expectedIndex.where) :
 			0;
 
@@ -1350,7 +1369,7 @@ async function applyMigration({ force = false, dbPath = DB_PATH } = {}) {
 	};
 }
 
-async function auditDatabaseStartup({ dbPath = DB_PATH } = {}) {
+async function auditDatabaseStartup({ autoMigrateSafe = false, dbPath = DB_PATH } = {}) {
 	const report = await auditDatabase({ dbPath, quickCheck: true });
 
 	const integrityErrors = report.errorIssues.filter(issue => issue.type === `integrity`);
@@ -1360,8 +1379,20 @@ async function auditDatabaseStartup({ dbPath = DB_PATH } = {}) {
 		throw new Error(`Database integrity check failed: ${detail}`);
 	}
 
+	if (autoMigrateSafe && report.status === `migration-required`) {
+		logInfo(`Applying ${report.safeIssues.length} safe database migration(s) automatically...`);
+		const migrated = await applyMigration({ force: false, dbPath });
+		if (!migrated.ok) {
+			logError(`Automatic safe database migration failed: ${migrated.message}`);
+			throw new Error(`Automatic safe database migration failed: ${migrated.message}`);
+		}
+		logInfo(migrated.message);
+		return migrated;
+	}
+
 	if ([`migration-required`, `force-required`, `error`].includes(report.status)) {
-		logWarn(`Database schema mismatch (${report.status}). Run npm run db:migrate to migrate.`);
+		const command = report.status === `force-required` ? `npm run db:migrate:force` : `npm run db:migrate`;
+		logWarn(`Database schema mismatch (${report.status}). Run ${command} to migrate.`);
 	}
 
 	return report;
