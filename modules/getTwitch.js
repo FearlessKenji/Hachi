@@ -396,7 +396,7 @@ async function getTwitch(
 				category: categoryName,
 				viewers: viewerCount,
 				thumbnail: profileImageUrl,
-				image: `https://static-cdn.jtvnw.net/previews-ttv/live_user_${broadcasterLogin}-640x360.jpg?cacheBypass=${Date.now()}`,
+				image: `https://static-cdn.jtvnw.net/previews-ttv/live_user_${broadcasterLogin}-640x360.jpg?cacheBypass=${now}`,
 				startedAt,
 			});
 			const sendComponents = liveComponents({

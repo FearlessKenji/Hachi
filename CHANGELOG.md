@@ -2,6 +2,15 @@
 
 Notable changes to Hachi are documented here.
 
+## v3.16.4 - 2026-12-30
+
+### Changed
+
+- Updated the project version to `3.16.4`.
+- Updated `syncMessage()`, `fetchPreviewImage()`, and `comparableImageUrl()` in `modules/streamUtils.js` so newly posted Twitch and Kick stream alerts refresh their preview image early once the platform generates a fresh frame (probing Kick by SHA-256 digest for up to 3 minutes until the image changes and refreshing Twitch once after 90 seconds of stream uptime), then refresh live preview images every 5 minutes even when viewer counts, title, and category are unchanged.
+- Updated `modules/getKick.js` to fetch live Kick preview JPEGs lazily (shared across guilds per poll) and upload them as `attachment://kick-preview-<timestamp>.jpg` on initial posts, startup warmup updates, and 5-minute refreshes when the channel permits `AttachFiles` (skipping redundant fallback or unchanged-frame edits, clearing old attachments on refresh/end, and falling back to the raw URL otherwise).
+- Updated `ws` to `8.23.4` (`package-lock.json`) and `vendor/tar-compat` (`tar-secure`) to `tar@8.2.3` to resolve `GHSA-8862-65x6-997w`, `GHSA-25qv-j4h4-x525`, and `GHSA-q375-c72j-q2hj`.
+
 ## v3.16.3 - 2026-12-30
 
 ### Changed
