@@ -4,6 +4,7 @@
 // (after a 90-second disconnect grace window) moves to PendingStreamVods after
 // its Discord edit, letting later streams use new messages while older replays
 // keep retrying until found or timed out.
+const { PermissionFlagsBits } = require(`discord.js`);
 const { Channels, KickLiveSessions, PendingStreamVods } = require(`../database/dbObjects.js`);
 const kickUser = require(`./kickUser.js`);
 const kickStreams = require(`./kickStreams.js`);
@@ -16,6 +17,7 @@ const authTokens = require(`../auth/authTokens.js`);
 const { warn, error } = require(`../utils/writeLog.js`);
 const {
 	OFFLINE_GRACE_MS,
+	buildPreviewAttachment,
 	clearOfflineGrace,
 	configuredProviderUsername,
 	consumeOfflineGrace,
@@ -23,6 +25,7 @@ const {
 	extractStartLabel,
 	extractStartUnix,
 	fetchMessage,
+	fetchPreviewImage,
 	findMessageVodUrl,
 	formatStreamTime,
 	isAwaitingVod,
@@ -79,6 +82,13 @@ function findKickVodUrl(target) {
 	return findMessageVodUrl({ embeds: target ? [target] : [] }, provider);
 }
 
+function canAttachFiles(discordChannel, client) {
+	if (!client?.user || typeof discordChannel?.permissionsFor !== `function`) {
+		return false;
+	}
+	return Boolean(discordChannel.permissionsFor(client.user)?.has(PermissionFlagsBits.AttachFiles));
+}
+
 function isEndedKickMessage(message) {
 	return message?.content === endedContent ||
 		message?.embeds?.[0]?.title?.endsWith(`was live`);
@@ -111,6 +121,7 @@ async function queueEndedKickMessage(chan, discordChannelId, existingMessage, ki
 		const pendingEmbed = offlineEmbed({ provider, existingEmbed, vodUrl: null });
 		const pendingComponents = offlineComponents({ provider, vodUrl: null, discordUrl });
 		await existingMessage.edit({
+			attachments: [],
 			content: endedContent,
 			embeds: [pendingEmbed],
 			components: pendingComponents,
@@ -180,7 +191,7 @@ async function finishUnavailableKickVod(pending, message) {
 	const discordUrl = extractDiscordUrl(message);
 	const embed = offlineEmbed({ provider, existingEmbed: message.embeds[0], vodUnavailable: true });
 	const components = offlineComponents({ provider, vodUrl: null, discordUrl });
-	await message.edit({ content: endedContent, embeds: [embed], components });
+	await message.edit({ attachments: [], content: endedContent, embeds: [embed], components });
 	await pending.destroy();
 }
 
@@ -278,6 +289,7 @@ async function processPendingKickVods(client, channelsById) {
 			});
 			const components = offlineComponents({ provider, vodUrl: vod.url, discordUrl });
 			await message.edit({
+				attachments: [],
 				content: endedContent,
 				embeds: [embed],
 				components,
@@ -391,6 +403,18 @@ async function getKick(
 		serverCount: servers.length,
 	});
 	let notificationCount = 0;
+	// Share live Kick preview image downloads across servers during one poll,
+	// fetched lazily only when a Discord message is actually sent or refreshed.
+	const previewFetches = new Map();
+	const getPreviewImage = url => {
+		if (!url) {
+			return Promise.resolve(null);
+		}
+		if (!previewFetches.has(url)) {
+			previewFetches.set(url, fetchPreviewImage(url));
+		}
+		return previewFetches.get(url);
+	};
 
 	for (const server of servers) {
 		const guild = client.guilds.cache.get(server.guildId);
@@ -529,7 +553,8 @@ async function getKick(
 					}
 				}
 
-				const sendEmbed = liveEmbed({
+				const usePreviewAttachment = Boolean(imageUrl && canAttachFiles(discordChannel, client));
+				const baseEmbedOptions = {
 					color: 0x00E701,
 					name: displayName,
 					title: streamTitle,
@@ -537,14 +562,45 @@ async function getKick(
 					category: categoryName,
 					viewers: viewerCount,
 					thumbnail: user?.profile_picture,
-					image: imageUrl,
 					startedAt,
+				};
+				const sendEmbed = liveEmbed({
+					...baseEmbedOptions,
+					// Use a canonical attachment placeholder for diffing so syncMessage
+					// only fetches and uploads a fresh JPEG when sending or refreshing.
+					image: usePreviewAttachment ? `attachment://kick-preview-0.jpg` : imageUrl,
 				});
 				const sendComponents = liveComponents({
 					provider,
 					url: streamUrl,
 					discordUrl: chan.discordUrl,
 				});
+				const preparePayload = usePreviewAttachment ?
+					async ({ now: refreshNow, reason, previousImageHash }) => {
+						const preview = await getPreviewImage(imageUrl);
+						const built = buildPreviewAttachment(preview, { prefix: `kick-preview`, timestamp: refreshNow });
+						if (!built) {
+							if (reason === `startup-preview` || reason === `periodic-preview`) {
+								return { skipEdit: true };
+							}
+							return {
+								attachments: [],
+								embed: liveEmbed({ ...baseEmbedOptions, image: imageUrl }),
+							};
+						}
+						if (reason === `startup-preview` && previousImageHash && preview.hash === previousImageHash) {
+							// Kick's CDN returned the same cached frame as the initial post;
+							// wait for the next startup probe instead of editing redundantly.
+							return { skipEdit: true };
+						}
+						return {
+							attachments: [],
+							embed: liveEmbed({ ...baseEmbedOptions, image: built.imageUrl }),
+							files: [built.attachment],
+							previewHash: preview.hash,
+						};
+					} :
+					null;
 
 				const syncedMessage = await syncMessage({
 					discordChannel,
@@ -554,6 +610,7 @@ async function getKick(
 					embed: sendEmbed,
 					components: sendComponents,
 					allowedRoleId,
+					preparePayload,
 					now,
 					onSend: message => Channels.update(
 						{ kickMessageId: message.id, kickIsLive: true },

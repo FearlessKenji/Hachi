@@ -429,18 +429,194 @@ async function validateStreamUpdateSuppression() {
 	});
 	await sync(liveEmbed({ ...embedOptions, image: `https://example.com/preview.jpg?cacheBypass=2` }));
 	assert(edits.length === 0, `An unchanged live alert was edited only for its preview query.`);
-	await sync(liveEmbed({ ...embedOptions, viewers: 12 }), baseNow);
-	assert(edits.length === 1 && edits[0].allowedMentions.roles.join(`,`) === `notify-role` &&
-		edits[0].allowedMentions.parse.length === 0,
-	`A changed viewer count did not update the alert with configured-role-only mentions.`);
-	await sync(liveEmbed({ ...embedOptions, viewers: 13 }), baseNow + 60_000);
+	// At the 5-minute mark, even an unchanged alert with a live preview refreshes its thumbnail.
+	await sync(liveEmbed({ ...embedOptions, image: `https://example.com/preview.jpg?cacheBypass=3` }), baseNow + (5 * 60 * 1000));
+	assert(edits.length === 1, `Live preview should refresh after 5 minutes even when viewers and title are unchanged.`);
+	await sync(liveEmbed({ ...embedOptions, viewers: 12 }), baseNow + (5 * 60 * 1000) + 60_000);
 	assert(edits.length === 1, `Viewer-count-only edits should be throttled within the 5-minute window.`);
-	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 13 }), baseNow + 120_000);
-	assert(edits.length === 2, `Title or category changes must bypass the viewer-only edit throttle.`);
-	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 14 }), baseNow + 120_000 + (5 * 60 * 1000));
+	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 12 }), baseNow + (5 * 60 * 1000) + 120_000);
+	assert(edits.length === 2 && edits[1].allowedMentions.roles.join(`,`) === `notify-role` &&
+		edits[1].allowedMentions.parse.length === 0,
+	`Title or category changes must bypass the 5-minute throttle with configured-role-only mentions.`);
+	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 13 }), baseNow + (10 * 60 * 1000) + 120_000);
 	assert(edits.length === 3, `Viewer-count-only edits should resume once the 5-minute interval elapses.`);
-	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 14 }), baseNow + 120_000 + (6 * 60 * 1000), buttonsWithDiscord);
-	assert(edits.length === 4, `Button changes should bypass viewer-only throttling.`);
+	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 13 }), baseNow + (10 * 60 * 1000) + 180_000, buttonsWithDiscord);
+	assert(edits.length === 4, `Button changes should bypass 5-minute throttling.`);
+	// Removing cacheBypass from an existing URL must be treated as a real URL change.
+	await sync(liveEmbed({ ...embedOptions, title: `Updated stream title`, viewers: 13, image: `https://example.com/preview.jpg` }),
+		baseNow + (10 * 60 * 1000) + 210_000, buttonsWithDiscord);
+	assert(edits.length === 5, `Removing cacheBypass from an embed image URL should trigger an immediate edit.`);
+
+	// Kick attachment previews normalize Discord's rewritten CDN URL so minutes 1-4 skip
+	// fetching/uploading while minute 5 invokes preparePayload to upload a fresh JPEG.
+	const kickMessage = {
+		id: `kick-attachment-alert`,
+		content: `Streamer just went live on Kick`,
+		createdTimestamp: baseNow,
+		embeds: [liveEmbed({
+			...embedOptions,
+			image: `https://cdn.discordapp.com/attachments/1/2/kick-preview-1000.jpg?ex=abc`,
+		}).toJSON()],
+		components: buttonsWithoutDiscord.map(row => row.toJSON()),
+		edit: async payload => {
+			kickEdits.push(payload);
+			kickMessage.embeds = payload.embeds.map(embed => embed.toJSON());
+		},
+	};
+	const kickEdits = [];
+	let prepareCalls = 0;
+	const kickChannel = { messages: { cache: new Map([[kickMessage.id, kickMessage]]) } };
+	const syncKickAttachment = (now) => syncMessage({
+		discordChannel: kickChannel,
+		messageId: kickMessage.id,
+		shouldEdit: true,
+		content: kickMessage.content,
+		embed: liveEmbed({ ...embedOptions, image: `attachment://kick-preview-0.jpg` }),
+		components: buttonsWithoutDiscord,
+		allowedRoleId: `notify-role`,
+		now,
+		preparePayload: async ({ now: refreshNow }) => {
+			prepareCalls += 1;
+			return {
+				attachments: [],
+				embed: liveEmbed({ ...embedOptions, image: `attachment://kick-preview-${refreshNow}.jpg` }),
+				files: [{ name: `kick-preview-${refreshNow}.jpg` }],
+			};
+		},
+		onSend: () => { throw new Error(`Existing Kick alert should not resend.`); },
+	});
+	await syncKickAttachment(baseNow + 60_000);
+	assert(kickEdits.length === 0 && prepareCalls === 0,
+		`Kick attachment preview should skip fetching/uploading inside the 5-minute window.`);
+	await syncKickAttachment(baseNow + (5 * 60 * 1000));
+	assert(kickEdits.length === 1 && prepareCalls === 1 &&
+		Array.isArray(kickEdits[0].attachments) && kickEdits[0].attachments.length === 0 &&
+		kickEdits[0].files?.length === 1 &&
+		kickMessage.embeds[0].image.url === `attachment://kick-preview-${baseNow + (5 * 60 * 1000)}.jpg`,
+	`Kick attachment preview should upload a fresh JPEG and clear prior attachments at 5 minutes.`);
+
+	// Newly posted Kick alert probes early until a new frame hash arrives, then
+	// settles into the 5-minute periodic refresh interval.
+	const freshStart = Date.parse(`2026-11-08T13:00:00Z`);
+	const freshPostNow = freshStart + 15_000;
+	const startupKickMessages = new Map();
+	const startupKickEdits = [];
+	const startupKickReasons = [];
+	let currentKickHash = `hash-stale`;
+	const startupKickChannel = {
+		messages: { cache: startupKickMessages },
+		send: async payload => {
+			const sent = {
+				id: `kick-startup-alert`,
+				content: payload.content,
+				createdTimestamp: freshPostNow,
+				embeds: payload.embeds.map(embed => embed.toJSON()),
+				components: (payload.components || []).map(row => row.toJSON?.() || row),
+				edit: async editPayload => {
+					startupKickEdits.push(editPayload);
+					sent.embeds = editPayload.embeds.map(embed => embed.toJSON());
+				},
+			};
+			startupKickMessages.set(sent.id, sent);
+			return sent;
+		},
+	};
+	const freshKickBase = { ...embedOptions, startedAt: new Date(freshStart).toISOString() };
+	const syncFreshKick = (shouldEdit, now) => syncMessage({
+		discordChannel: startupKickChannel,
+		messageId: `kick-startup-alert`,
+		shouldEdit,
+		content: `Streamer just went live on Kick`,
+		embed: liveEmbed({ ...freshKickBase, image: `attachment://kick-preview-0.jpg` }),
+		components: buttonsWithoutDiscord,
+		allowedRoleId: `notify-role`,
+		now,
+		preparePayload: async ({ now: refreshNow, reason, previousImageHash }) => {
+			startupKickReasons.push(reason);
+			if (reason === `startup-preview` && previousImageHash && currentKickHash === previousImageHash) {
+				return { skipEdit: true };
+			}
+			return {
+				attachments: [],
+				embed: liveEmbed({ ...freshKickBase, image: `attachment://kick-preview-${refreshNow}.jpg` }),
+				files: [{ name: `kick-preview-${refreshNow}.jpg` }],
+				previewHash: currentKickHash,
+			};
+		},
+		onSend: () => Promise.resolve(),
+	});
+	await syncFreshKick(false, freshPostNow);
+	// +1 min: Kick CDN still returns the stale prior-stream frame -> no Discord edit.
+	await syncFreshKick(true, freshPostNow + 60_000);
+	assert(startupKickEdits.length === 0 && startupKickReasons.at(-1) === `startup-preview`,
+		`Unchanged Kick startup frame should skip Discord edits while warmup continues.`);
+	// +2 min: Kick generates a fresh live frame -> immediate upload, warmup finishes.
+	currentKickHash = `hash-live-1`;
+	await syncFreshKick(true, freshPostNow + 120_000);
+	assert(startupKickEdits.length === 1 &&
+		startupKickMessages.get(`kick-startup-alert`).embeds[0].image.url ===
+			`attachment://kick-preview-${freshPostNow + 120_000}.jpg`,
+	`Newly generated Kick startup frame should update the alert immediately.`);
+	// +3 min (+1 min after startup refresh): settled into 5-minute interval, no fetch/edit.
+	const reasonsAfterStartup = startupKickReasons.length;
+	await syncFreshKick(true, freshPostNow + 180_000);
+	assert(startupKickEdits.length === 1 && startupKickReasons.length === reasonsAfterStartup,
+		`Kick preview should stop startup probing once a fresh frame has been uploaded.`);
+	// +7 min (+5 min after startup refresh): periodic 5-minute refresh triggers.
+	currentKickHash = `hash-live-2`;
+	await syncFreshKick(true, freshPostNow + 120_000 + (5 * 60 * 1000));
+	assert(startupKickEdits.length === 2 && startupKickReasons.at(-1) === `periodic-preview`,
+		`Kick preview should resume 5-minute periodic refreshes after startup warmup.`);
+
+	// Newly posted Twitch alert refreshes once early (~90s after stream start), then every 5 min.
+	const twitchStartupMessages = new Map();
+	const twitchStartupEdits = [];
+	const twitchStartupChannel = {
+		messages: { cache: twitchStartupMessages },
+		send: async payload => {
+			const sent = {
+				id: `twitch-startup-alert`,
+				content: payload.content,
+				createdTimestamp: freshPostNow,
+				embeds: payload.embeds.map(embed => embed.toJSON()),
+				components: (payload.components || []).map(row => row.toJSON?.() || row),
+				edit: async editPayload => {
+					twitchStartupEdits.push(editPayload);
+					sent.embeds = editPayload.embeds.map(embed => embed.toJSON());
+				},
+			};
+			twitchStartupMessages.set(sent.id, sent);
+			return sent;
+		},
+	};
+	const syncFreshTwitch = (shouldEdit, now) => syncMessage({
+		discordChannel: twitchStartupChannel,
+		messageId: `twitch-startup-alert`,
+		shouldEdit,
+		content: `Streamer just went live on Twitch`,
+		embed: liveEmbed({ ...freshKickBase, image: `https://example.com/preview.jpg?cacheBypass=${now}` }),
+		components: buttonsWithoutDiscord,
+		allowedRoleId: `notify-role`,
+		now,
+		onSend: () => Promise.resolve(),
+	});
+	await syncFreshTwitch(false, freshPostNow);
+	// +60s (75s into stream): wait for the 90-second stream-start mark.
+	await syncFreshTwitch(true, freshPostNow + 60_000);
+	assert(twitchStartupEdits.length === 0,
+		`Twitch startup refresh should wait until the stream has been live for 90 seconds.`);
+	// +120s (135s into stream): one early startup refresh runs.
+	await syncFreshTwitch(true, freshPostNow + 120_000);
+	assert(twitchStartupEdits.length === 1,
+		`Twitch startup preview should refresh once early after stream start.`);
+	// +180s: settled into 5-minute interval.
+	await syncFreshTwitch(true, freshPostNow + 180_000);
+	assert(twitchStartupEdits.length === 1,
+		`Twitch should not repeat startup refreshes after the early refresh runs.`);
+	// +5 min after startup refresh: normal 5-minute refresh runs.
+	await syncFreshTwitch(true, freshPostNow + 120_000 + (5 * 60 * 1000));
+	assert(twitchStartupEdits.length === 2,
+		`Twitch should resume 5-minute preview refreshes after the startup refresh.`);
 }
 
 async function validateReplayWorkerBounds() {

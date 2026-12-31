@@ -3,24 +3,43 @@
 // Twitch and Kick notifications use the same Discord-side behavior: find target
 // channels, build embeds and link buttons, fetch/edit messages, track offline
 // reconnect grace windows, format role mentions, and load server/channel state.
-const { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } = require(`discord.js`);
+const {
+	ActionRowBuilder,
+	AttachmentBuilder,
+	ButtonBuilder,
+	ButtonStyle,
+	EmbedBuilder,
+} = require(`discord.js`);
+const { Buffer } = require(`node:buffer`);
+const { createHash } = require(`node:crypto`);
 const { URL } = require(`node:url`);
 const { Op } = require(`sequelize`);
 const { Servers, Channels } = require(`../database/dbObjects.js`);
+const { fetchProviderApi } = require(`./providerFetch.js`);
 const { warn } = require(`../utils/writeLog.js`);
 
 const STREAM_TIME_ZONE = `America/New_York`;
 const STREAM_HANDLE_PATTERN = /^[a-z0-9_-]+$/u;
 // Retry age begins when Hachi confirms the stream ended, not when it started.
 const VOD_WAIT_MS = 6 * 60 * 60 * 1000;
-// Viewer counts change almost every poll; throttle viewer-only Discord edits
-// while still applying title, category, link, and offline changes immediately.
+// Refresh viewer counts and live stream preview frames every 5 minutes while
+// still applying title, category, button, and offline updates immediately.
 const VIEWER_ONLY_EDIT_INTERVAL_MS = 5 * 60 * 1000;
+const LIVE_PREVIEW_REFRESH_INTERVAL_MS = VIEWER_ONLY_EDIT_INTERVAL_MS;
+// Newly started streams often serve a cached prior frame or placeholder during
+// the first ~60-90 seconds. Probe early after posting so the first fresh live
+// frame replaces it as soon as possible, then settle into the 5-minute interval.
+const STARTUP_PREVIEW_PROBE_INTERVAL_MS = 45 * 1000;
+const STARTUP_PREVIEW_REFRESH_DELAY_MS = 90 * 1000;
+const STARTUP_PREVIEW_WARMUP_WINDOW_MS = 3 * 60 * 1000;
+const MAX_PREVIEW_IMAGE_BYTES = 8 * 1024 * 1024;
+const ATTACHMENT_IMAGE_PATTERN = /^attachment:\/\/[a-zA-Z0-9_.-]+$/u;
+const KICK_PREVIEW_FILENAME_PATTERN = /(?:^|\/)kick-preview-\d+\.(?:jpe?g|png|webp)$/iu;
 // Wait 90 seconds before marking a live stream ended so brief OBS/ingest drops
 // reconnect cleanly on the same Discord alert without a duplicate ping.
 const OFFLINE_GRACE_MS = 90 * 1000;
 const MAX_TRACKED_STATE_ENTRIES = 2000;
-const lastLiveEditTimestamps = new Map();
+const liveAlertStates = new Map();
 const offlineGraceEntries = new Map();
 
 function setBoundedMapEntry(map, key, value) {
@@ -31,11 +50,15 @@ function setBoundedMapEntry(map, key, value) {
 	}
 }
 
-function rememberLiveEditTimestamp(messageId, timestamp = Date.now()) {
+function getLiveAlertState(messageId) {
+	return messageId ? liveAlertStates.get(messageId) || null : null;
+}
+
+function setLiveAlertState(messageId, state) {
 	if (!messageId) {
 		return;
 	}
-	setBoundedMapEntry(lastLiveEditTimestamps, messageId, timestamp);
+	setBoundedMapEntry(liveAlertStates, messageId, state);
 }
 
 function offlineGraceKey(provider, channelId) {
@@ -436,18 +459,102 @@ function offlineComponents({ provider, vodUrl = null, discordUrl = null }) {
 	});
 }
 
+function safeEmbedImageUrl(value) {
+	if (typeof value !== `string` || !value.trim()) {
+		return null;
+	}
+	const trimmed = value.trim();
+	if (ATTACHMENT_IMAGE_PATTERN.test(trimmed)) {
+		return trimmed;
+	}
+	return safeHttpUrl(trimmed);
+}
+
+function previewExtensionFromContentType(contentType) {
+	const normalized = String(contentType || ``).split(`;`)[0].trim().toLowerCase();
+	if (normalized === `image/jpeg` || normalized === `image/jpg`) {
+		return `jpg`;
+	}
+	if (normalized === `image/png`) {
+		return `png`;
+	}
+	if (normalized === `image/webp`) {
+		return `webp`;
+	}
+	return null;
+}
+
+async function fetchPreviewImage(url) {
+	const safeUrl = safeHttpUrl(url);
+	if (!safeUrl) {
+		return null;
+	}
+	try {
+		const response = await fetchProviderApi(safeUrl, {
+			headers: {
+				Accept: `image/*`,
+			},
+		});
+		if (!response.ok) {
+			return null;
+		}
+		const extension = previewExtensionFromContentType(response.headers?.get?.(`content-type`));
+		if (!extension) {
+			return null;
+		}
+		const arrayBuffer = await response.arrayBuffer();
+		const buffer = Buffer.from(arrayBuffer);
+		if (!buffer.length || buffer.length > MAX_PREVIEW_IMAGE_BYTES) {
+			return null;
+		}
+		// Keep only a SHA-256 digest in memory after upload so startup warmup can
+		// detect when Kick serves a newly generated frame without retaining buffers.
+		const hash = createHash(`sha256`).update(buffer).digest(`hex`);
+		return { buffer, extension, hash };
+	} catch {
+		return null;
+	}
+}
+
+function buildPreviewAttachment(preview, { prefix = `kick-preview`, timestamp = Date.now() } = {}) {
+	if (!preview?.buffer?.length || !preview.extension) {
+		return null;
+	}
+	const name = `${prefix}-${timestamp}.${preview.extension}`;
+	return {
+		attachment: new AttachmentBuilder(preview.buffer, { name }),
+		imageUrl: `attachment://${name}`,
+		name,
+	};
+}
+
 function comparableImageUrl(value) {
 	if (!value) {
 		return null;
 	}
+	const trimmed = String(value).trim();
+	if (ATTACHMENT_IMAGE_PATTERN.test(trimmed)) {
+		const filename = trimmed.slice(`attachment://`.length);
+		return KICK_PREVIEW_FILENAME_PATTERN.test(filename) ? `attachment://kick-preview` : trimmed;
+	}
 	try {
-		const url = new URL(value);
-		// Preview URLs deliberately carry a fresh query value each poll. That is
-		// not a visible stream change and must not force a Discord edit.
-		url.searchParams.delete(`cacheBypass`);
+		const url = new URL(trimmed);
+		// Discord rewrites uploaded attachment://kick-preview-<ts>.jpg images to
+		// cdn.discordapp.com/attachments/...; normalize both to one canonical marker
+		// so periodic attachment refreshes do not trigger 1-minute edit loops.
+		if ((url.hostname === `cdn.discordapp.com` || url.hostname === `media.discordapp.net`) &&
+			KICK_PREVIEW_FILENAME_PATTERN.test(url.pathname)) {
+			return `attachment://kick-preview`;
+		}
+		// Normalize changing cacheBypass timestamps to a fixed marker when present
+		// so Twitch's per-poll timestamps do not force 1-minute edits, while adding
+		// or removing cacheBypass still registers as a real URL change.
+		if (url.searchParams.has(`cacheBypass`)) {
+			url.searchParams.set(`cacheBypass`, `1`);
+		}
 		return url.toString();
 	} catch {
-		return value;
+		return trimmed;
 	}
 }
 
@@ -479,6 +586,82 @@ function comparableComponents(components) {
 	return extractMessageButtons(components);
 }
 
+function hasCacheBypassParam(value) {
+	if (typeof value !== `string` || !value.trim()) {
+		return false;
+	}
+	try {
+		return new URL(value.trim()).searchParams.has(`cacheBypass`);
+	} catch {
+		return false;
+	}
+}
+
+function createStartupPreviewState({ embedData, now, hasPreparePayload }) {
+	const imageUrl = embedData?.image?.url;
+	if (!imageUrl) {
+		return null;
+	}
+	const startUnix = extractStartUnix(embedData);
+	const streamStartedAtMs = startUnix !== null ? startUnix * 1000 : null;
+	if (hasPreparePayload) {
+		if (streamStartedAtMs !== null && (now - streamStartedAtMs) >= STARTUP_PREVIEW_WARMUP_WINDOW_MS) {
+			return null;
+		}
+		return {
+			mode: `hash`,
+			lastProbeAt: now,
+			windowEndsAt: now + STARTUP_PREVIEW_WARMUP_WINDOW_MS,
+		};
+	}
+	if (!hasCacheBypassParam(imageUrl)) {
+		return null;
+	}
+	if (streamStartedAtMs !== null && (now - streamStartedAtMs) >= STARTUP_PREVIEW_REFRESH_DELAY_MS) {
+		return null;
+	}
+	return {
+		mode: `delay`,
+		refreshAt: Math.max(
+			now + STARTUP_PREVIEW_PROBE_INTERVAL_MS,
+			(streamStartedAtMs ?? now) + STARTUP_PREVIEW_REFRESH_DELAY_MS,
+		),
+	};
+}
+
+function isStartupPreviewDue(startupPreview, now) {
+	if (!startupPreview) {
+		return false;
+	}
+	if (startupPreview.mode === `hash`) {
+		return now <= startupPreview.windowEndsAt &&
+			(now - startupPreview.lastProbeAt) >= STARTUP_PREVIEW_PROBE_INTERVAL_MS;
+	}
+	if (startupPreview.mode === `delay`) {
+		return now >= startupPreview.refreshAt;
+	}
+	return false;
+}
+
+function updateStartupPreviewAfterEdit(startupPreview, { now, previousImageHash, newPreviewHash }) {
+	if (!startupPreview) {
+		return null;
+	}
+	if (startupPreview.mode === `hash`) {
+		if (newPreviewHash && previousImageHash && newPreviewHash !== previousImageHash) {
+			return null;
+		}
+		if (now >= startupPreview.windowEndsAt) {
+			return null;
+		}
+		return { ...startupPreview, lastProbeAt: now };
+	}
+	if (startupPreview.mode === `delay`) {
+		return now >= startupPreview.refreshAt ? null : startupPreview;
+	}
+	return null;
+}
+
 async function syncMessage({
 	discordChannel,
 	messageId,
@@ -487,18 +670,48 @@ async function syncMessage({
 	embed,
 	components = [],
 	allowedRoleId,
+	preparePayload = null,
 	onSend,
 	now = Date.now(),
 }) {
 	// Provider text can contain Discord mention syntax. Only the configured
 	// notification role may ping when an alert is sent or refreshed.
 	const allowedMentions = { parse: [], roles: allowedRoleId ? [allowedRoleId] : [] };
+	const hasPreparePayload = typeof preparePayload === `function`;
+	const buildDiscordPayload = async ({ isEdit, reason, previousImageHash = null }) => {
+		const prepared = hasPreparePayload ?
+			await preparePayload({ isEdit, now, reason, previousImageHash }) :
+			null;
+		if (prepared?.skipEdit) {
+			return { skipEdit: true, previewHash: prepared.previewHash ?? null };
+		}
+		const resolvedEmbed = prepared?.embed || embed;
+		const payload = {
+			content,
+			embeds: [resolvedEmbed],
+			components,
+			allowedMentions,
+		};
+		if (prepared?.files?.length) {
+			payload.files = prepared.files;
+		}
+		if (isEdit && Array.isArray(prepared?.attachments)) {
+			payload.attachments = prepared.attachments;
+		}
+		return {
+			skipEdit: false,
+			payload,
+			resolvedEmbed,
+			previewHash: prepared?.previewHash ?? null,
+		};
+	};
 
 	if (shouldEdit && messageId) {
 		const existingMessage = await fetchMessage(discordChannel, messageId);
 		if (existingMessage) {
-			// Keep the one-minute provider poll accurate without a Discord write when
-			// visible fields are unchanged, and throttle viewer-count-only edits.
+			// Apply title, category, button, and link changes immediately. Probe
+			// newly posted alerts early until a fresh preview is ready, then throttle
+			// viewer-count and preview refreshes to every 5 minutes.
 			const sameContent = existingMessage.content === content;
 			const sameComponents = JSON.stringify(comparableComponents(existingMessage.components)) ===
 				JSON.stringify(comparableComponents(components));
@@ -508,26 +721,99 @@ async function syncMessage({
 				JSON.stringify(comparableLiveEmbed(existingMessage.embeds?.[0], { includeViewers: true })) ===
 				JSON.stringify(comparableLiveEmbed(embed, { includeViewers: true }));
 			const requiresImmediateEdit = !sameContent || !sameComponents || !sameNonViewerEmbed;
+			const embedData = typeof embed?.toJSON === `function` ? embed.toJSON() : embed;
+			const hasLivePreview = Boolean(embedData?.image?.url);
+			const trackedState = getLiveAlertState(existingMessage.id);
+			const lastEditedAt = trackedState?.lastEditedAt ??
+				existingMessage.editedTimestamp ??
+				existingMessage.createdTimestamp ??
+				0;
+			const previousImageHash = trackedState?.lastPreviewHash ?? null;
+			let startupPreview = trackedState?.startupPreview ?? null;
+			if (startupPreview?.mode === `hash` && now > startupPreview.windowEndsAt) {
+				startupPreview = null;
+			}
 
+			let editReason = null;
 			if (requiresImmediateEdit) {
-				await existingMessage.edit({ content, embeds: [embed], components, allowedMentions });
-				rememberLiveEditTimestamp(existingMessage.id, now);
-			} else if (!sameFullEmbed) {
-				const lastEditedAt = lastLiveEditTimestamps.get(existingMessage.id) ??
-					existingMessage.editedTimestamp ??
-					existingMessage.createdTimestamp ??
-					0;
-				if (!lastEditedAt || (now - lastEditedAt) >= VIEWER_ONLY_EDIT_INTERVAL_MS) {
-					await existingMessage.edit({ content, embeds: [embed], components, allowedMentions });
-					rememberLiveEditTimestamp(existingMessage.id, now);
+				editReason = `immediate`;
+			} else if (hasLivePreview && isStartupPreviewDue(startupPreview, now)) {
+				editReason = `startup-preview`;
+			} else {
+				const intervalElapsed = lastEditedAt > 0 && (now - lastEditedAt) >= LIVE_PREVIEW_REFRESH_INTERVAL_MS;
+				const shouldRefreshViewers = !sameFullEmbed && (!lastEditedAt || intervalElapsed);
+				const shouldRefreshPreview = sameFullEmbed && hasLivePreview && intervalElapsed;
+				if (shouldRefreshViewers) {
+					editReason = `viewer-refresh`;
+				} else if (shouldRefreshPreview) {
+					editReason = `periodic-preview`;
 				}
+			}
+
+			if (editReason) {
+				const built = await buildDiscordPayload({
+					isEdit: true,
+					reason: editReason,
+					previousImageHash,
+				});
+				// Avoid redundant edits when a fallback preview produces the exact
+				// message already shown on Discord (e.g. during a thumbnail outage).
+				const unchangedFallback = !built.skipEdit &&
+					hasPreparePayload &&
+					editReason === `immediate` &&
+					!built.payload.files?.length &&
+					sameContent &&
+					sameComponents &&
+					JSON.stringify(comparableLiveEmbed(existingMessage.embeds?.[0], { includeViewers: true })) ===
+						JSON.stringify(comparableLiveEmbed(built.resolvedEmbed, { includeViewers: true }));
+
+				if (built.skipEdit || unchangedFallback) {
+					const nextStartup = editReason === `startup-preview` && startupPreview?.mode === `hash` ?
+						(now >= startupPreview.windowEndsAt ? null : { ...startupPreview, lastProbeAt: now }) :
+						startupPreview;
+					setLiveAlertState(existingMessage.id, {
+						lastEditedAt: lastEditedAt || now,
+						lastPreviewHash: previousImageHash,
+						startupPreview: nextStartup,
+					});
+				} else {
+					await existingMessage.edit(built.payload);
+					const nextStartup = updateStartupPreviewAfterEdit(startupPreview, {
+						now,
+						previousImageHash,
+						newPreviewHash: built.previewHash,
+					});
+					setLiveAlertState(existingMessage.id, {
+						lastEditedAt: now,
+						lastPreviewHash: built.previewHash ?? previousImageHash,
+						startupPreview: nextStartup,
+					});
+				}
+			} else if (!trackedState || startupPreview !== trackedState.startupPreview) {
+				setLiveAlertState(existingMessage.id, {
+					lastEditedAt: lastEditedAt || now,
+					lastPreviewHash: previousImageHash,
+					startupPreview,
+				});
 			}
 			return existingMessage;
 		}
 	}
 
-	const message = await discordChannel.send({ content, embeds: [embed], components, allowedMentions });
-	rememberLiveEditTimestamp(message.id, now);
+	const built = await buildDiscordPayload({ isEdit: false, reason: `send` });
+	const message = await discordChannel.send(built.payload);
+	const sentEmbedData = typeof built.resolvedEmbed?.toJSON === `function` ?
+		built.resolvedEmbed.toJSON() :
+		built.resolvedEmbed;
+	setLiveAlertState(message.id, {
+		lastEditedAt: now,
+		lastPreviewHash: built.previewHash,
+		startupPreview: createStartupPreviewState({
+			embedData: sentEmbedData,
+			now,
+			hasPreparePayload,
+		}),
+	});
 	try {
 		await onSend(message);
 	} catch (err) {
@@ -538,6 +824,7 @@ async function syncMessage({
 		} catch (cleanupError) {
 			warn(`Failed to delete unsaved stream alert ${message.id}:`, cleanupError);
 		}
+		liveAlertStates.delete(message.id);
 		throw err;
 	}
 	return message;
@@ -598,7 +885,7 @@ function liveEmbed({
 		embed.setThumbnail(safeThumb);
 	}
 
-	const safeImg = safeHttpUrl(image);
+	const safeImg = safeEmbedImageUrl(image);
 	if (safeImg) {
 		embed.setImage(safeImg);
 	}
@@ -673,7 +960,9 @@ function offlineEmbed({ provider, existingEmbed, vodUrl, imageUrl, vodUnavailabl
 }
 
 module.exports = {
+	LIVE_PREVIEW_REFRESH_INTERVAL_MS,
 	OFFLINE_GRACE_MS,
+	buildPreviewAttachment,
 	clearOfflineGrace,
 	configuredProviderUsername,
 	consumeOfflineGrace,
@@ -681,6 +970,7 @@ module.exports = {
 	extractStartLabel,
 	extractStartUnix,
 	fetchMessage,
+	fetchPreviewImage,
 	findMessageVodUrl,
 	formatDiscordTime,
 	formatStreamDate,

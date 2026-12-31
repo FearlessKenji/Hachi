@@ -4,6 +4,12 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
+# v3.16.4 - 2026-12-30
+
+### Stream Notifications
+
+- Live Twitch and Kick stream alerts now update their stream preview image early right after a stream starts (so a newly started stream's first live frame replaces any cached or placeholder preview quickly) and then refresh it every 5 minutes even when the viewer count, title, and category stay unchanged. Kick alerts upload fresh preview frames directly (when Hachi has **Attach Files** permission in the announcement channel, falling back to Kick's image link otherwise) and clear the temporary preview attachment once the stream ends.
+
 # v3.16.3 - 2026-12-30
 
 ### Stream Notifications
