@@ -4,6 +4,12 @@ These notes are written for server owners and moderators. They include changes
 that affect setup, security, day-to-day use, or visible bot behavior. For the
 full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hachi/blob/main/CHANGELOG.md).
 
+# v3.16.5 - 2027-01-02
+
+### Modmail
+
+- Clicking **Create Ticket** on the `#modmail` panel now asks for confirmation privately before opening a ticket (letting members know whether opening the ticket will ping the mod team based on the server's configured ping roles), while still linking directly to their existing channel if they already have an open ticket.
+
 # v3.16.4 - 2026-12-30
 
 ### Stream Notifications

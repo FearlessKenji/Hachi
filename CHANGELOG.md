@@ -2,6 +2,13 @@
 
 Notable changes to Hachi are documented here.
 
+## v3.16.5 - 2027-01-02
+
+### Changed
+
+- Updated the project version to `3.16.5`.
+- Added an ephemeral confirmation step (`promptCreateTicket`, `buildCreateConfirmation`, `modmail:create-confirm`, `modmail:create-cancel`) to the Modmail **Create Ticket** button in `utils/modmail.js` and `commands/globalCommands/admin/modmail.js`, tailoring the warning text to whether ping roles are configured and short-circuiting immediately when the member already has an open ticket.
+
 ## v3.16.4 - 2026-12-30
 
 ### Changed

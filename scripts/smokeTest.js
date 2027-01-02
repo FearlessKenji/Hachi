@@ -72,6 +72,7 @@ const {
 	validateBirthdayMemberRetention,
 	validateModmailCleanupRetry,
 	validateModmailContracts,
+	validateModmailCreateConfirmation,
 	validateModmailEntryChannelCache,
 	validateModmailTranscriptDelivery,
 	validatePatchNoteBroadcastSnapshot,
@@ -98,6 +99,7 @@ async function main() {
 	await test(`/raid audit filters non-risky explicit allows`, validateRaidAuditExplicitAllowFiltering);
 	await test(`component handlers have routable customId prefixes`, assertComponentHandlersAreRoutable);
 	await test(`Modmail panels, numbering, and role access expose valid contracts`, validateModmailContracts);
+	await test(`Modmail Create Ticket prompts for confirmation based on ping role configuration`, validateModmailCreateConfirmation);
 	await test(`Modmail transcripts page, compress, and split without losing text`, validateModmailTranscriptDelivery);
 	await test(`stored Modmail tickets refresh transcripts and recover failed closes`, validateStoredModmailReopenAndClose);
 	await test(`failed Modmail channel deletion remains retryable`, validateModmailCleanupRetry);

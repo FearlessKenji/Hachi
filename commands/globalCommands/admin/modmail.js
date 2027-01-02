@@ -22,6 +22,7 @@ const {
 	getConfig,
 	getRoleIds,
 	handleTicketComponent,
+	promptCreateTicket,
 	sendStoredTranscript,
 	ticketName,
 } = require(`../../../utils/modmail.js`);
@@ -349,7 +350,13 @@ module.exports = {
 		const parts = interaction.customId.split(`:`);
 
 		if (parts[1] === `create`) {
-			return createTicket(interaction);
+			return promptCreateTicket(interaction);
+		}
+		if (parts[1] === `create-confirm`) {
+			return createTicket(interaction, { fromConfirmation: true });
+		}
+		if (parts[1] === `create-cancel`) {
+			return interaction.update({ content: `Ticket creation cancelled.`, components: [] });
 		}
 		if (parts[1] === `setup`) {
 			return handleSetup(interaction, parts[2], parts[3]);
