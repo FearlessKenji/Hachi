@@ -27,8 +27,10 @@ const {
 	fetchMessage,
 	fetchPreviewImage,
 	findMessageVodUrl,
+	findPreviewAttachment,
 	formatStreamTime,
 	isAwaitingVod,
+	isSharedKickChannelThumbnailUrl,
 	isVodUnavailable,
 	liveComponents,
 	liveEmbed,
@@ -37,6 +39,7 @@ const {
 	offlineComponents,
 	offlineEmbed,
 	roleMention,
+	safeHttpUrl,
 	shouldDelayOfflineEnd,
 	streamCategory,
 	streamViewerCount,
@@ -89,6 +92,23 @@ function canAttachFiles(discordChannel, client) {
 	return Boolean(discordChannel.permissionsFor(client.user)?.has(PermissionFlagsBits.AttachFiles));
 }
 
+// Keep a message's last uploaded Kick preview attachment bound as attachment://
+// so Discord re-signs it permanently instead of expiring or colliding on Kick's
+// shared static channel thumbnail URL.
+function preservedOfflinePreview(message) {
+	const preserved = findPreviewAttachment(message);
+	if (preserved) {
+		return {
+			attachments: [{ id: preserved.id }],
+			imageUrl: `attachment://${preserved.name}`,
+		};
+	}
+	return {
+		attachments: [],
+		imageUrl: null,
+	};
+}
+
 function isEndedKickMessage(message) {
 	return message?.content === endedContent ||
 		message?.embeds?.[0]?.title?.endsWith(`was live`);
@@ -118,10 +138,11 @@ async function queueEndedKickMessage(chan, discordChannelId, existingMessage, ki
 		// Edit before queueing, so a failed Discord edit cannot be mistaken for
 		// an announcement that was already marked ended.
 		const discordUrl = extractDiscordUrl(existingMessage) || chan.discordUrl;
-		const pendingEmbed = offlineEmbed({ provider, existingEmbed, vodUrl: null });
+		const { attachments, imageUrl } = preservedOfflinePreview(existingMessage);
+		const pendingEmbed = offlineEmbed({ provider, existingEmbed, vodUrl: null, imageUrl });
 		const pendingComponents = offlineComponents({ provider, vodUrl: null, discordUrl });
 		await existingMessage.edit({
-			attachments: [],
+			attachments,
 			content: endedContent,
 			embeds: [pendingEmbed],
 			components: pendingComponents,
@@ -189,9 +210,15 @@ async function checkEndedKickMessage(chan, server, guild, client, kickSlug, prov
 
 async function finishUnavailableKickVod(pending, message) {
 	const discordUrl = extractDiscordUrl(message);
-	const embed = offlineEmbed({ provider, existingEmbed: message.embeds[0], vodUnavailable: true });
+	const { attachments, imageUrl } = preservedOfflinePreview(message);
+	const embed = offlineEmbed({
+		provider,
+		existingEmbed: message.embeds[0],
+		imageUrl,
+		vodUnavailable: true,
+	});
 	const components = offlineComponents({ provider, vodUrl: null, discordUrl });
-	await message.edit({ attachments: [], content: endedContent, embeds: [embed], components });
+	await message.edit({ attachments, content: endedContent, embeds: [embed], components });
 	await pending.destroy();
 }
 
@@ -211,6 +238,16 @@ async function processPendingKickVods(client, channelsById) {
 		lastReplayRowId = replayRows.at(-1).id;
 	}
 	const replayLookups = new Map();
+	const vodPreviewFetches = new Map();
+	const getVodPreviewImage = url => {
+		if (!url) {
+			return Promise.resolve(null);
+		}
+		if (!vodPreviewFetches.has(url)) {
+			vodPreviewFetches.set(url, fetchPreviewImage(url));
+		}
+		return vodPreviewFetches.get(url);
+	};
 	await processReplayRows(replayRows, async pending => {
 		try {
 			let discordChannel = client.channels?.cache?.get(pending.discordChannelId);
@@ -281,19 +318,50 @@ async function processPendingKickVods(client, channelsById) {
 			}
 
 			const discordUrl = extractDiscordUrl(message);
+			const preserved = findPreviewAttachment(message);
+			const hasUniqueVodThumbnail = Boolean(
+				safeHttpUrl(vod.thumbnail) && !isSharedKickChannelThumbnailUrl(vod.thumbnail),
+			);
+			let attachments = [];
+			let files;
+			let imageUrl = null;
+			if (hasUniqueVodThumbnail) {
+				imageUrl = vod.thumbnail;
+			} else if (preserved) {
+				// Preserve the stream's own live preview attachment rather than
+				// overwriting it with Kick's shared static channel thumbnail URL.
+				attachments = [{ id: preserved.id }];
+				imageUrl = `attachment://${preserved.name}`;
+			} else if (vod.thumbnail && canAttachFiles(discordChannel, client)) {
+				const preview = await getVodPreviewImage(vod.thumbnail);
+				const built = buildPreviewAttachment(preview, { prefix: `kick-preview` });
+				if (built) {
+					imageUrl = built.imageUrl;
+					files = [built.attachment];
+				} else {
+					imageUrl = vod.thumbnail;
+				}
+			} else if (vod.thumbnail && !message.embeds[0]?.image?.url) {
+				imageUrl = vod.thumbnail;
+			}
+
 			const embed = offlineEmbed({
 				provider,
 				existingEmbed: message.embeds[0],
 				vodUrl: vod.url,
-				imageUrl: vod.thumbnail,
+				imageUrl,
 			});
 			const components = offlineComponents({ provider, vodUrl: vod.url, discordUrl });
-			await message.edit({
-				attachments: [],
+			const editPayload = {
+				attachments,
 				content: endedContent,
 				embeds: [embed],
 				components,
-			});
+			};
+			if (files?.length) {
+				editPayload.files = files;
+			}
+			await message.edit(editPayload);
 			await pending.destroy();
 		} catch (err) {
 			error(`Failed to update pending Kick replay for message ${pending.messageId}:`, err);

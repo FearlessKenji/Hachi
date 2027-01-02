@@ -7,6 +7,7 @@ const {
 	ButtonStyle,
 	ChannelType,
 	EmbedBuilder,
+	MessageFlags,
 	OverwriteType,
 	PermissionFlagsBits,
 } = require(`discord.js`);
@@ -510,14 +511,71 @@ async function recoverIncompleteTicket(interaction, ticket, config) {
 	return { state: removed === 1 ? `removed` : `pending` };
 }
 
-async function createTicket(interaction) {
+function buildCreateConfirmation(config) {
+	const { pingRoleIds } = getRoleIds(config);
+	const content = pingRoleIds.length ?
+		`Are you sure you want to open a ticket? This will create a private channel and ping the mod team.` :
+		`Are you sure you want to open a ticket? This will create a private channel for the mod team.`;
+
+	return {
+		content,
+		components: [new ActionRowBuilder().addComponents(
+			new ButtonBuilder()
+				.setCustomId(`modmail:create-confirm`)
+				.setLabel(`Open Ticket`)
+				.setStyle(ButtonStyle.Primary),
+			new ButtonBuilder()
+				.setCustomId(`modmail:create-cancel`)
+				.setLabel(`Cancel`)
+				.setStyle(ButtonStyle.Secondary),
+		)],
+		flags: MessageFlags.Ephemeral,
+	};
+}
+
+async function promptCreateTicket(interaction) {
 	const config = await getConfig(interaction.guild.id);
 
 	if (!config) {
-		return interaction.reply({ content: `Modmail is not configured.`, ephemeral: true });
+		return interaction.reply({ content: `Modmail is not configured.`, flags: MessageFlags.Ephemeral });
 	}
 
-	await interaction.deferReply({ ephemeral: true });
+	// Skip the confirmation prompt when the member already has an active ticket channel.
+	const existingTicket = await ModmailTickets.findOne({
+		where: { guildId: interaction.guild.id, openerId: interaction.user.id, status: `open` },
+	});
+	if (existingTicket?.channelId) {
+		const existingChannel = interaction.guild.channels.cache.get(existingTicket.channelId) ||
+			await interaction.guild.channels.fetch(existingTicket.channelId).catch(() => null);
+		if (existingChannel) {
+			return interaction.reply({
+				content: `You already have an open ticket: <#${existingTicket.channelId}>`,
+				flags: MessageFlags.Ephemeral,
+			});
+		}
+	}
+
+	return interaction.reply(buildCreateConfirmation(config));
+}
+
+async function createTicket(interaction, { fromConfirmation = false } = {}) {
+	const config = await getConfig(interaction.guild.id);
+	const finishReply = content => interaction.editReply(
+		fromConfirmation ? { content, components: [] } : content,
+	);
+
+	if (!config) {
+		if (fromConfirmation) {
+			return interaction.update({ content: `Modmail is not configured.`, components: [] });
+		}
+		return interaction.reply({ content: `Modmail is not configured.`, flags: MessageFlags.Ephemeral });
+	}
+
+	if (fromConfirmation) {
+		await interaction.deferUpdate();
+	} else {
+		await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+	}
 	let ticket;
 	let created = false;
 	for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -529,7 +587,7 @@ async function createTicket(interaction) {
 			const existingChannel = interaction.guild.channels.cache.get(ticket.channelId) ||
 				await interaction.guild.channels.fetch(ticket.channelId).catch(() => null);
 			if (existingChannel) {
-				return interaction.editReply(`You already have an open ticket: <#${ticket.channelId}>`);
+				return finishReply(`You already have an open ticket: <#${ticket.channelId}>`);
 			}
 			// Retire an orphaned open ticket whose Discord channel disappeared while offline.
 			await ticket.update({ channelId: null, deleteAt: null, status: ticket.storedAt ? `stored` : `deleted` });
@@ -537,10 +595,10 @@ async function createTicket(interaction) {
 		}
 		const recovery = await recoverIncompleteTicket(interaction, ticket, config);
 		if (recovery.state === `recovered`) {
-			return interaction.editReply(recovery.message);
+			return finishReply(recovery.message);
 		}
 		if (recovery.state === `pending`) {
-			return interaction.editReply(`Your ticket is still being created. Please try again shortly.`);
+			return finishReply(`Your ticket is still being created. Please try again shortly.`);
 		}
 	}
 	if (!created) {
@@ -566,7 +624,7 @@ async function createTicket(interaction) {
 			components: buildOpenControls(ticket.id),
 			content: welcomeText(interaction.user.id, pingRoleIds),
 		});
-		await interaction.editReply(`Your ticket has been created: ${channel}`);
+		await finishReply(`Your ticket has been created: ${channel}`);
 	} catch (err) {
 		if (!channelIdSaved) {
 			// Discord channel creation and SQLite cannot share a transaction. If
@@ -592,7 +650,7 @@ async function createTicket(interaction) {
 		// Once the channel ID is durable, keep the ticket even if its starter
 		// message or interaction reply fails. Another click can find that channel.
 		error(`Modmail ticket ${ticket.id} has a channel but setup was incomplete:`, err);
-		await interaction.editReply(`Your ticket channel was created: <#${channel.id}>. Hachi could not finish its setup; please contact a moderator.`)
+		await finishReply(`Your ticket channel was created: <#${channel.id}>. Hachi could not finish its setup; please contact a moderator.`)
 			.catch(() => null);
 	}
 }
@@ -1373,6 +1431,7 @@ async function cleanupClosedTickets(client, now = new Date()) {
 
 module.exports = {
 	buildCategoryOverwrites,
+	buildCreateConfirmation,
 	buildEntryPanel,
 	buildTicketOverwrites,
 	cleanupClosedTickets,
@@ -1385,6 +1444,7 @@ module.exports = {
 	invalidateEntryChannelCache,
 	memberHasConfiguredRole,
 	memberIsStaff,
+	promptCreateTicket,
 	restoreDeletedPanel,
 	sendStoredTranscript,
 	ticketName,

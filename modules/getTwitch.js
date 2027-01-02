@@ -194,7 +194,9 @@ async function processPendingTwitchVod(pending, client, twitchAuthToken, vodLook
 			return;
 		}
 
-		const imageUrl = vod.thumbnail_url ?
+		// Ignore Twitch's temporary 404_processing placeholder so offlineEmbed keeps
+		// the stream's last live preview image instead of a blank processing icon.
+		const imageUrl = vod.thumbnail_url && !/404_processing/iu.test(vod.thumbnail_url) ?
 			vod.thumbnail_url.replace(`%{width}`, `640`).replace(`%{height}`, `360`) :
 			null;
 		const discordUrl = extractDiscordUrl(existingMessage);

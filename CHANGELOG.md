@@ -2,6 +2,14 @@
 
 Notable changes to Hachi are documented here.
 
+## v3.16.5 - 2027-01-02
+
+### Changed
+
+- Updated the project version to `3.16.5`.
+- Added an ephemeral confirmation step (`promptCreateTicket`, `buildCreateConfirmation`, `modmail:create-confirm`, `modmail:create-cancel`) to the Modmail **Create Ticket** button in `utils/modmail.js` and `commands/globalCommands/admin/modmail.js`, tailoring the warning text to whether ping roles are configured and short-circuiting immediately when the member already has an open ticket.
+- Updated `offlineEmbed()`, `findPreviewAttachment()`, and `isSharedKickChannelThumbnailUrl()` in `modules/streamUtils.js` plus `modules/getKick.js` and `modules/getTwitch.js` so ended Twitch and Kick stream alerts preserve their last live preview image when no VoD (or only a temporary `404_processing` thumbnail) is available, and ended Kick alerts retain their message-owned `attachment://kick-preview-...` attachment instead of replacing it with Kick's shared static channel thumbnail URL.
+
 ## v3.16.4 - 2026-12-30
 
 ### Changed

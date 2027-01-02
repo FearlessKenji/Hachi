@@ -563,6 +563,138 @@ function validateModmailContracts() {
 	assert(roles.effectiveRoleIds.join(`,`) === `allowed,shared,ping`, `Ping roles were not merged into effective Modmail access.`);
 }
 
+async function validateModmailCreateConfirmation() {
+	const { MessageFlags } = require(`discord.js`);
+	const { ModmailConfigs, ModmailTickets, sequelize } = require(resolveProject(`database`, `dbObjects.js`));
+	const modmailCommand = requireFresh(`commands`, `globalCommands`, `admin`, `modmail.js`);
+	const original = {
+		findConfig: ModmailConfigs.findByPk,
+		findOne: ModmailTickets.findOne,
+		createTicketRow: ModmailTickets.create,
+		transaction: sequelize.transaction,
+	};
+	const guildId = `modmail-confirm-guild`;
+	let config = {
+		guildId,
+		ticketCategoryId: `cat-1`,
+		nextTicketNumber: 12,
+		pingRoleIdsJson: JSON.stringify([`mod-role`]),
+		allowedRoleIdsJson: JSON.stringify([]),
+		increment: async () => { config.nextTicketNumber += 1; },
+	};
+	let openTicket = null;
+	const createdChannels = [];
+	const sentWelcomeMessages = [];
+	const existingChannels = new Map([[`existing-ticket-chan`, { id: `existing-ticket-chan` }]]);
+	const guild = {
+		id: guildId,
+		roles: { everyone: { id: guildId } },
+		members: { me: { id: `bot-id` } },
+		channels: {
+			cache: existingChannels,
+			fetch: async id => existingChannels.get(id) || null,
+			create: async options => {
+				const created = {
+					id: `new-ticket-channel`,
+					toString: () => `<#new-ticket-channel>`,
+					send: async payload => { sentWelcomeMessages.push(payload); },
+					delete: async () => null,
+				};
+				createdChannels.push(options);
+				return created;
+			},
+		},
+	};
+	const makeInteraction = customId => {
+		const calls = { deferredUpdate: false, edits: [], replies: [], updates: [] };
+		return {
+			calls,
+			customId,
+			guild,
+			user: { id: `member-1`, tag: `Member#0001` },
+			deferUpdate: async () => { calls.deferredUpdate = true; },
+			editReply: async payload => { calls.edits.push(payload); },
+			reply: async payload => { calls.replies.push(payload); },
+			update: async payload => { calls.updates.push(payload); },
+		};
+	};
+
+	try {
+		ModmailConfigs.findByPk = async () => config;
+		ModmailTickets.findOne = async () => openTicket;
+		ModmailTickets.create = async values => {
+			const row = {
+				id: 99,
+				...values,
+				update: async patch => Object.assign(row, patch),
+				destroy: async () => null,
+			};
+			return row;
+		};
+		sequelize.transaction = async (_options, task) => task({});
+
+		// 1. With ping roles configured, prompt mentions pinging the mod team.
+		const pingPrompt = makeInteraction(`modmail:create`);
+		await modmailCommand.handleComponent(pingPrompt);
+		const pingReply = pingPrompt.calls.replies[0];
+		const pingButtons = pingReply?.components?.[0]?.toJSON?.()?.components || [];
+		assert(pingReply?.flags === MessageFlags.Ephemeral &&
+			/ping the mod team/iu.test(pingReply.content) &&
+			pingButtons.map(btn => btn.custom_id).join(`,`) === `modmail:create-confirm,modmail:create-cancel` &&
+			createdChannels.length === 0,
+		`Modmail create button did not show an ephemeral ping confirmation before opening a ticket.`);
+
+		// 2. Without ping roles configured, prompt omits any mention of pinging.
+		config = {
+			...config,
+			pingRoleIdsJson: JSON.stringify([]),
+			allowedRoleIdsJson: JSON.stringify([`access-only-role`]),
+		};
+		const silentPrompt = makeInteraction(`modmail:create`);
+		await modmailCommand.handleComponent(silentPrompt);
+		const silentReply = silentPrompt.calls.replies[0];
+		assert(silentReply?.flags === MessageFlags.Ephemeral &&
+			!/ping/iu.test(silentReply.content) &&
+			/private channel/iu.test(silentReply.content),
+		`Modmail create confirmation mentioned pinging when no ping roles were configured.`);
+
+		// 3. Cancel updates the ephemeral prompt and clears buttons without creating a channel.
+		const cancelInteraction = makeInteraction(`modmail:create-cancel`);
+		await modmailCommand.handleComponent(cancelInteraction);
+		assert(cancelInteraction.calls.updates.length === 1 &&
+			cancelInteraction.calls.updates[0].components?.length === 0 &&
+			createdChannels.length === 0,
+		`Cancelling Modmail confirmation did not clear the confirmation prompt.`);
+
+		// 4. Existing active open ticket skips confirmation and links directly to the ticket channel.
+		openTicket = { id: 50, channelId: `existing-ticket-chan`, status: `open` };
+		const existingPrompt = makeInteraction(`modmail:create`);
+		await modmailCommand.handleComponent(existingPrompt);
+		assert(existingPrompt.calls.replies.length === 1 &&
+			existingPrompt.calls.replies[0].content.includes(`<#existing-ticket-chan>`) &&
+			!existingPrompt.calls.replies[0].components?.length,
+		`Modmail create prompt did not short-circuit when the member already had an open ticket.`);
+		openTicket = null;
+
+		// 5. Confirm defers the update, creates the ticket channel, sends the welcome message, and clears buttons.
+		const confirmInteraction = makeInteraction(`modmail:create-confirm`);
+		await modmailCommand.handleComponent(confirmInteraction);
+		assert(confirmInteraction.calls.deferredUpdate &&
+			createdChannels.length === 1 &&
+			createdChannels[0].name === `ticket-0012` &&
+			sentWelcomeMessages.length === 1 &&
+			confirmInteraction.calls.edits.length === 1 &&
+			confirmInteraction.calls.edits[0].content.includes(`<#new-ticket-channel>`) &&
+			confirmInteraction.calls.edits[0].components?.length === 0,
+		`Confirming Modmail creation did not create the ticket and clear confirmation buttons.`);
+	} finally {
+		ModmailConfigs.findByPk = original.findConfig;
+		ModmailTickets.findOne = original.findOne;
+		ModmailTickets.create = original.createTicketRow;
+		sequelize.transaction = original.transaction;
+	}
+}
+
 async function validateModmailTranscriptDelivery() {
 	const { Collection, PermissionFlagsBits } = require(`discord.js`);
 	const { ModmailConfigs, ModmailTickets } = require(resolveProject(`database`, `dbObjects.js`));
@@ -1138,6 +1270,7 @@ module.exports = {
 	validateBirthdayMemberRetention,
 	validateModmailCleanupRetry,
 	validateModmailContracts,
+	validateModmailCreateConfirmation,
 	validateModmailEntryChannelCache,
 	validateModmailTranscriptDelivery,
 	validatePatchNoteBroadcastSnapshot,
