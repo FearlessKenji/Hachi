@@ -528,6 +528,38 @@ function buildPreviewAttachment(preview, { prefix = `kick-preview`, timestamp = 
 	};
 }
 
+function findPreviewAttachment(message) {
+	const attachments = message?.attachments;
+	if (!attachments) {
+		return null;
+	}
+	const list = typeof attachments.values === `function` ?
+		[...attachments.values()] :
+		(Array.isArray(attachments) ? attachments : []);
+	return list.find(item =>
+		item?.id &&
+		typeof item.name === `string` &&
+		KICK_PREVIEW_FILENAME_PATTERN.test(item.name),
+	) || null;
+}
+
+// Kick's channel and VoD APIs reuse one static channel-wide URL across every
+// stream and past VoD, which causes Discord's image proxy to show the same
+// cached screenshot on unrelated ended alerts.
+function isSharedKickChannelThumbnailUrl(value) {
+	const safeUrl = safeHttpUrl(value);
+	if (!safeUrl) {
+		return false;
+	}
+	try {
+		const parsed = new URL(safeUrl);
+		return parsed.hostname === `web.kick.com` &&
+			/^\/api\/v1\/channels\/\d+\/thumbnail\.(?:jpe?g|png|webp)$/iu.test(parsed.pathname);
+	} catch {
+		return false;
+	}
+}
+
 function comparableImageUrl(value) {
 	if (!value) {
 		return null;
@@ -946,11 +978,15 @@ function offlineEmbed({ provider, existingEmbed, vodUrl, imageUrl, vodUnavailabl
 		`${provider} stream was live`;
 	const footerText = offlineFooter(existingEmbed, endedAt);
 
+	const resolvedImageUrl = safeEmbedImageUrl(imageUrl) ||
+		safeEmbedImageUrl(existingEmbed?.image?.url) ||
+		null;
+
 	embed
 		.setTitle(title)
 		.setURL(safeHttpUrl(vodUrl) || null)
 		.setFields(fields)
-		.setImage(safeHttpUrl(imageUrl) || null);
+		.setImage(resolvedImageUrl);
 
 	if (footerText) {
 		embed.setFooter({ text: footerText });
@@ -972,11 +1008,13 @@ module.exports = {
 	fetchMessage,
 	fetchPreviewImage,
 	findMessageVodUrl,
+	findPreviewAttachment,
 	formatDiscordTime,
 	formatStreamDate,
 	formatStreamTime,
 	groupChannels,
 	isAwaitingVod,
+	isSharedKickChannelThumbnailUrl,
 	isVodUnavailable,
 	liveComponents,
 	liveEmbed,
@@ -985,6 +1023,7 @@ module.exports = {
 	offlineComponents,
 	offlineEmbed,
 	roleMention,
+	safeHttpUrl,
 	shouldDelayOfflineEnd,
 	streamCategory,
 	streamViewerCount,

@@ -378,8 +378,9 @@ async function validateStreamUpdateSuppression() {
 	assert(pendingOffline.footer.text === `11/8/2026 – 11/9/2026` &&
 		pendingOffline.fields.find(field => field.name === `Ended`)?.value === `<t:${endedUnix}:t>` &&
 		pendingOffline.fields.find(field => field.name === `Ended`)?.inline === false &&
-		pendingOffline.fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...`,
-	`Ended embed did not record a non-inline Ended timestamp, cross-midnight date range, and pending replay field.`);
+		pendingOffline.fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...` &&
+		pendingOffline.image?.url === embedOptions.image,
+	`Ended embed did not record a non-inline Ended timestamp, cross-midnight date range, pending replay field, and preserved preview image.`);
 	assert(offlineComponents({ provider: `Twitch`, vodUrl: null, discordUrl: null }).length === 0,
 		`Ended stream without Discord URL or VoD should omit all link buttons.`);
 	const completedOffline = offlineEmbed({
@@ -952,12 +953,14 @@ async function validateTwitchPendingVodUpdate() {
 		assert(pendingStore.rows.has(`new-twitch-message-1`) &&
 			newLiveMessage.embeds[0].fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...`,
 		`A Twitch provider error should defer the expired replay cutoff.`);
+		const livePreviewImage = newLiveMessage.embeds[0].image?.url;
 		vodResult = null;
 		await getTwitch(client);
 		assert(newLiveMessage.embeds[0].fields.find(field => field.name === `Replay`)?.value ===
 			`No VoD available` && newLiveMessage.embeds[0].footer.text === endedFooter &&
+			newLiveMessage.embeds[0].image?.url === livePreviewImage &&
 			!pendingStore.rows.has(`new-twitch-message-1`) && channel.twitchStreamId === `stream-3`,
-		`Twitch did not finish an expired replay without changing the current live stream.`);
+		`Twitch did not finish an expired replay while preserving its end time and last live preview image.`);
 
 		// A temporary Users lookup failure still has the existing Search Channels
 		// fallback for the profile image and a matching broadcaster ID.
@@ -1043,9 +1046,11 @@ async function validateKickChannelRouting() {
 	const message = {
 		id: `message-id`,
 		content: `Old Kick just went live`,
+		attachments: new Map([[`kick-att-1`, { id: `kick-att-1`, name: `kick-preview-12345.jpg` }]]),
 		embeds: [{
 			title: `Old Kick is now live`,
 			url: `https://kick.com/old_kick_name`,
+			image: { url: `https://cdn.discordapp.com/attachments/1/2/kick-preview-12345.jpg?ex=abc` },
 			fields: [{ name: `Kick`, value: `[Watch stream](https://kick.com/old_kick_name)` }],
 			footer: { text: `Started 10/23/2026, 4:09 AM EDT. Last edited 10/23/2026, 4:46 PM EDT.` },
 		}],
@@ -1055,6 +1060,14 @@ async function validateKickChannelRouting() {
 			message.content = payload.content;
 			message.embeds = payload.embeds.map(embed => embed.toJSON?.() || embed);
 			message.components = (payload.components || []).map(row => row.toJSON?.() || row);
+			if (Array.isArray(payload.attachments)) {
+				const retainedIds = new Set(payload.attachments.map(item => item.id));
+				for (const key of [...message.attachments.keys()]) {
+					if (!retainedIds.has(key)) {
+						message.attachments.delete(key);
+					}
+				}
+			}
 		},
 	};
 	const messageMap = new Map([[message.id, message]]);
@@ -1164,8 +1177,10 @@ async function validateKickChannelRouting() {
 		await getKick(client);
 		assert(vodLookups.join(`,`) === `current_kick_name`, `Kick VoD lookup did not use Kick's resolved slug.`);
 		assert(edits.length === 1 && message.content === `The Kick stream has ended.` &&
-			message.embeds[0].fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...`,
-		`Kick did not mark the stream ended while the VoD was unavailable.`);
+			message.embeds[0].fields.find(field => field.name === `Replay`)?.value === `Fetching VoD...` &&
+			edits[0].attachments?.[0]?.id === `kick-att-1` &&
+			message.embeds[0].image?.url === `attachment://kick-preview-12345.jpg`,
+		`Kick did not mark the stream ended while preserving its live preview attachment.`);
 		assert(channel.kickIsLive === false && pendingStore.rows.has(message.id) &&
 			pendingStore.rows.get(message.id).startLabel === `10/23/2026, 4:09 AM EDT`,
 		`Kick did not queue the original announcement after marking it ended.`);
@@ -1183,13 +1198,16 @@ async function validateKickChannelRouting() {
 		vodResult = {
 			url: `https://kick.com/current_kick_name/videos/test-vod`,
 			startTime: `2026-10-23 08:09:00`,
+			thumbnail: `https://web.kick.com/api/v1/channels/9516548/thumbnail.jpeg?height=720`,
 		};
 		await getKick(client);
 		assert(edits.length === 2 &&
 			!message.embeds[0].fields.some(field => field.name === `Replay`) &&
 			message.components[0]?.components?.[0]?.label === `Watch Kick VoD` &&
-			message.components[0]?.components?.[0]?.url === `https://kick.com/current_kick_name/videos/test-vod`,
-		`Kick did not replace the pending status with a Watch Kick VoD button after finding a VoD.`);
+			message.components[0]?.components?.[0]?.url === `https://kick.com/current_kick_name/videos/test-vod` &&
+			edits[1].attachments?.[0]?.id === `kick-att-1` &&
+			message.embeds[0].image?.url === `attachment://kick-preview-12345.jpg`,
+		`Kick did not preserve the stream's live preview attachment when Kick returned its shared static channel thumbnail URL.`);
 		assert(message.embeds[0].footer.text === pendingFooter,
 			`Kick changed its recorded end time when the VoD became available.`);
 		assert(pendingStore.rows.size === 0 && channel.kickIsLive === false,
@@ -1218,8 +1236,10 @@ async function validateKickChannelRouting() {
 		await getKick(client);
 		assert(message.embeds[0].fields.find(field => field.name === `Replay`)?.value ===
 			`No VoD available` && message.embeds[0].footer.text === pendingFooter &&
+			message.embeds[0].image?.url === `attachment://kick-preview-12345.jpg` &&
+			edits.at(-1)?.attachments?.[0]?.id === `kick-att-1` &&
 			pendingStore.rows.size === 0,
-		`Kick did not finish an expired replay while preserving its end time.`);
+		`Kick did not finish an expired replay while preserving its end time and last live preview attachment.`);
 
 		// Exercise the provider's actual missing-slug response through the
 		// notification loop, which must leave VoD state untouched.

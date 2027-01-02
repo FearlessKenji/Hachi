@@ -10,6 +10,10 @@ full developer history, see [CHANGELOG.md](https://github.com/FearlessKenji/Hach
 
 - Clicking **Create Ticket** on the `#modmail` panel now asks for confirmation privately before opening a ticket (letting members know whether opening the ticket will ping the mod team based on the server's configured ping roles), while still linking directly to their existing channel if they already have an open ticket.
 
+### Stream Notifications
+
+- Ended Kick stream alerts now keep each stream's own last live preview screenshot instead of replacing it with Kick's shared static channel thumbnail (which caused multiple ended Kick embeds to display the same cached image). Both Twitch and Kick ended alerts also preserve their last live preview image when no VoD is available.
+
 # v3.16.4 - 2026-12-30
 
 ### Stream Notifications
